@@ -7,7 +7,7 @@
 // subscription scope and filters on the VM write operation completing.
 // ----------------------------------------------------------------------------
 
-targetScope = 'subscription'
+targetScope = 'resourceGroup'
 
 @description('Name for the Activity Log alert.')
 param alertName string = 'gpu-vm-deploy-succeeded'
