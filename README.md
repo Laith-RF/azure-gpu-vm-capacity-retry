@@ -1,192 +1,389 @@
-# GPU VM Capacity-Retry Deployment
+# Regional GPU VM Capacity-Retry Runbook
 
-Deploys an **NVads A10 v5** GPU VM into a capacity-constrained region (default
-**UAE North**) by retrying on a schedule until capacity appears, sweeping
-availability zones each cycle, and notifying you the moment it succeeds.
+This repository contains one self-contained Azure Automation PowerShell runbook:
+[`deploy-with-retry.ps1`](deploy-with-retry.ps1).
 
-> **Scenario:** Quota is approved but there is no capacity for the SKU in the
-> region. Capacity may free up when other customers deallocate/delete VMs. This
-> solution polls and grabs it the instant it's available.
+The runbook attempts to deploy one regional (non-zonal) Azure VM and its network
+resources. It is intended for VM sizes whose quota is approved but whose regional
+capacity is temporarily unavailable. Run it on a schedule until Azure can allocate
+the VM, then disable the schedule.
 
----
+The default deployment is:
 
-## What's in the box
+| Setting | Default |
+|---|---|
+| Region | UAE North (`uaenorth`) |
+| VM size | `Standard_NV36ads_A10_v5` |
+| Operating system | Windows Server 2022 Azure Edition |
+| Placement | Regional, with no availability zone |
+| Network | New VNet, subnet, NSG, NIC, and optional public IP |
+| Authentication | Azure Automation system-assigned managed identity |
+| Deployment mode | ARM incremental deployment |
 
-| File | Purpose |
-|------|---------|
-| `deploy-vm.bicep` | Atomic VM + NIC + NSG (+ optional public IP), zone-parameterized. Windows is the default OS; Linux is optional. |
-| `deploy-vm.parameters.json` | Edit this: VM name, size, admin user, **Windows password** (or SSH key for Linux). |
-| `deploy-with-retry.sh` | Bash retry wrapper (Azure CLI). For cron / Cloud Shell / Container Instances. |
-| `deploy-with-retry.ps1` | **All-in-one** PowerShell runbook (embedded VM template + retry logic). Recommended for Azure Automation. |
-| `logic-app-recurrence.json` | No-code scheduler: a Logic App that runs every 5 min and posts to Teams on success. |
-| `activity-log-alert.bicep` | Backstop alert that emails/Teams you when the VM is created, even if the script's own notification fails. |
+## How it works
 
----
+Each job performs one regional deployment attempt:
 
-## Why this design (not just a blind retry)
+1. Azure Automation authenticates with its system-assigned managed identity.
+2. The runbook writes its embedded ARM template to a temporary file.
+3. It deploys the VM and network resources into the target resource group.
+4. Capacity failures are treated as retryable and left for the next scheduled job.
+5. Azure throttling receives bounded exponential-backoff retries in the same job.
+6. Quota, authorization, policy, template, and unknown errors stop the runbook.
+7. A successful deployment optionally sends a Teams webhook notification.
+8. The temporary ARM template is removed whether the job succeeds or fails.
 
-- **Atomic + idempotent.** Everything deploys as one Bicep template in
-  `Incremental` mode. A failed VM allocation doesn't accumulate orphaned NICs,
-  disks, or IPs — reusing the same names on the next run reuses the same
-  dependencies.
-- **Zone sweep.** GPU capacity surfaces *per availability zone*. Each cycle
-  tries zones 1, 2, 3, then regional, so you catch capacity wherever it lands.
-- **Error classification.** The wrapper distinguishes three outcomes instead of
-  retrying blindly:
-  - *Capacity* errors (`AllocationFailed`, `ZonalAllocationFailed`,
-    `SkuNotAvailable`, …) → try next zone / next cycle.
-  - *Throttling* (`429`, `TooManyRequests`) → exponential backoff.
-  - *Terminal* errors (quota, auth, bad template) → **stop and alert a human**,
-    because retrying will never fix them.
-- **Two notification paths.** The script fires a Teams webhook on success; the
-  Activity Log alert is an independent backstop.
+Resource names remain stable between attempts, and the template uses incremental
+mode. Repeated jobs therefore reuse previously created dependencies instead of
+creating a new VNet, NIC, NSG, or public IP each time.
 
----
+## Before you start
 
-## Prerequisites
+You need:
 
-1. **Quota confirmed.** GPU families often default to **0 cores** until approved.
-   Verify the NVadsA10v5 family quota in UAE North is genuinely > 0:
-   ```bash
-   az vm list-usage --location uaenorth -o table | grep -i "NVADSA10v5"
-   ```
-2. Azure CLI (`az`) **or** PowerShell `Az.Resources`, plus `jq` + `curl` for the bash script.
-3. A target **resource group** (create it once; the template fills it):
-   ```bash
-   az group create -n rg-gpu-uaenorth -l uaenorth
-   ```
-4. For the default Windows VM, a strong **administrator password**. If you switch
-   `osType` to `linux`, use an **SSH key pair** (`ssh-keygen -t rsa -b 4096`) and
-   pass the public key to `-AdminSshPublicKey`.
-5. (Optional) A **Teams Incoming Webhook** URL for success notifications.
+- An Azure subscription where you can create resource groups and Automation
+  accounts.
+- `Owner` or `User Access Administrator` at the target resource-group scope to
+  grant the Automation account identity a role.
+- Approved quota for the selected VM family and region. The default VM requires
+  36 NVads A10 v5 family vCPUs.
+- Permission under your organization's Azure Policy to create the VM and network
+  resources used by the template.
+- A strong Windows administrator password, or an SSH public key for Linux.
 
----
+Check **Subscriptions > Usage + quotas** in the Azure portal before scheduling the
+runbook. Also review policy assignments because a policy denial is a terminal
+configuration error, not a capacity shortage.
 
-## Quick start
+## 1. Create the target resource group
 
-### 1. Configure
-Edit `deploy-vm.parameters.json` — keep `osType` on `windows` for the default
-image, set `adminPassword`, and adjust `vmName` / `vmSize` if needed. Switch
-`osType` to `linux` only if you also want to use `adminSshPublicKey`.
+The target resource group receives the VM, VNet, NSG, NIC, disk, and optional
+public IP. It may be separate from the resource group that contains the Automation
+account.
 
-### 2. Test a single attempt (foreground)
+### Azure portal
+
+1. Open [Azure portal](https://portal.azure.com).
+2. Search for **Resource groups** and select **Create**.
+3. Select the subscription.
+4. Enter a name, for example `rg-gpu-uaenorth`.
+5. Select **UAE North** or the region where the VM will be deployed.
+6. Select **Review + create**, then **Create**.
+
+### Azure CLI
+
 ```bash
-chmod +x deploy-with-retry.sh
-./deploy-with-retry.sh \
-  --resource-group rg-gpu-uaenorth \
-  --location uaenorth \
-  --vm-size Standard_NV36ads_A10_v5 \
-  --teams-webhook "https://outlook.office.com/webhook/XXXX"
+az group create \
+  --name rg-gpu-uaenorth \
+  --location uaenorth
 ```
-Exit codes: `0` = deployed, `75` = no capacity this cycle (re-invoke later),
-`1` = terminal error (stop, check log).
 
-### 2b. Azure Automation / PowerShell (single script, no external template files)
-Import `deploy-with-retry.ps1` as a runbook and schedule it every 5 minutes.
-Use managed identity with Contributor on the target resource group:
+If required, register the resource providers once per subscription:
+
+```bash
+az provider register --namespace Microsoft.Compute
+az provider register --namespace Microsoft.Network
+az provider register --namespace Microsoft.Automation
+```
+
+## 2. Create the Azure Automation account
+
+1. In Azure portal, search for **Automation Accounts** and select **Create**.
+2. Select the subscription and an existing management resource group, or create
+   one such as `rg-automation-uaenorth`.
+3. Enter a globally unique account name, for example `aa-gpu-capacity-retry`.
+4. Select a supported Automation account region. This does not have to match the
+   VM region, although using a nearby region keeps the setup easy to understand.
+5. On the identity settings, enable **System assigned managed identity** when the
+   option is available.
+6. Select **Review + create**, then **Create**.
+
+If the identity was not enabled during creation:
+
+1. Open the Automation account.
+2. Under **Account Settings**, select **Identity**.
+3. Set **System assigned** to **On** and select **Save**.
+4. Record the displayed **Object (principal) ID** for troubleshooting.
+
+The system-assigned managed identity is the Automation account's service principal.
+It is sometimes mistakenly called the "manager entity." The runbook uses this
+identity so no Azure login password or service-principal secret is required.
+
+## 3. Grant access to the target resource group
+
+The embedded template creates compute and networking resources, so the simplest
+resource-group-scoped role is **Contributor**. Do not grant it at subscription
+scope unless this runbook must deploy into multiple resource groups.
+
+### Azure portal
+
+1. Open the target resource group, for example `rg-gpu-uaenorth`.
+2. Select **Access control (IAM)**.
+3. Select **Add > Add role assignment**.
+4. Choose **Contributor**, then select **Next**.
+5. For **Assign access to**, choose **Managed identity**.
+6. Select **Select members**.
+7. Choose the subscription and **Automation account** as the managed identity
+   type, then select `aa-gpu-capacity-retry`.
+8. Select **Review + assign** twice.
+
+Role-assignment propagation can take several minutes.
+
+### Azure CLI
+
+Copy the principal ID from **Automation account > Identity**, then run:
+
+```bash
+subscriptionId="<SUBSCRIPTION_ID>"
+principalId="<AUTOMATION_ACCOUNT_PRINCIPAL_ID>"
+targetResourceGroup="rg-gpu-uaenorth"
+scope="/subscriptions/${subscriptionId}/resourceGroups/${targetResourceGroup}"
+
+az role assignment create \
+  --assignee-object-id "$principalId" \
+  --assignee-principal-type ServicePrincipal \
+  --role Contributor \
+  --scope "$scope"
+```
+
+Verify the assignment under **Automation account > Identity > Azure role
+assignments**, or under the target resource group's **Access control (IAM)** page.
+
+## 4. Create the PowerShell runtime environment
+
+Use the current Runtime Environment experience rather than the legacy shared
+module experience.
+
+1. Open the Automation account.
+2. On **Overview**, select **Try Runtime Environment experience** if it is shown.
+3. Under **Process Automation**, select **Runtime Environments > Create**.
+4. Use a name such as `PowerShell-7.4-Az`.
+5. Set **Language** to **PowerShell**.
+6. Set **Runtime version** to **7.4**.
+7. On **Packages**, confirm the default **Az** PowerShell package is present.
+8. Select **Review + create**, then **Create**.
+
+The default Az package contains the two modules required by this runbook:
+
+- `Az.Accounts` for `Connect-AzAccount` and `Set-AzContext`.
+- `Az.Resources` for ARM deployments and deployment-operation details.
+
+Do not mix legacy AzureRM modules with Az modules. If the runtime was customized,
+confirm both modules are available by temporarily running:
 
 ```powershell
-.\deploy-with-retry.ps1 `
-  -ResourceGroup rg-gpu-uaenorth `
-  -Location uaenorth `
-  -VmName gpu-nv36-a10 `
-  -VmSize Standard_NV36ads_A10_v5 `
-  -OsType windows `
-  -AdminUsername azureuser `
-  -AdminPassword '<STRONG_PASSWORD>' `
-  -UseManagedIdentity $true
+Get-Module -ListAvailable Az.Accounts, Az.Resources |
+    Select-Object Name, Version
 ```
 
-In runbook mode, "no capacity yet" exits `0` by default (`-TreatNoCapacityAsSuccess $true`)
-so jobs stay healthy while retrying on schedule.
-The runbook is single-cycle per job (no internal infinite loop) and only does
-short bounded backoff retries for throttling.
+## 5. Create and publish the runbook
 
-### 3. Schedule it — pick one
+Azure Automation calls these **runbooks**, not workbooks. Azure Workbooks are a
+different Azure Monitor dashboard feature and are not required.
 
-**Option A — cron (simplest).** Runs every 5 minutes; the script does one cycle
-per run and exits.
-```cron
-*/5 * * * * TEAMS_WEBHOOK_URL="https://..." /path/deploy-with-retry.sh --resource-group rg-gpu-uaenorth >> /var/log/gpu-retry.log 2>&1
+1. In the Automation account, select **Runbooks** under **Process Automation**.
+2. Select **Create**.
+3. Choose the option to upload a local file and select
+   `deploy-with-retry.ps1`.
+4. Name it `deploy-with-retry`.
+5. Set **Runbook type** to **PowerShell**.
+6. Select the `PowerShell-7.4-Az` runtime environment.
+7. Select **Create**.
+8. Open the runbook and select **Edit in portal**.
+9. Confirm the script is present, then select **Save**.
+10. Select **Publish** and confirm. Only the published version runs as a normal
+    job or schedule.
+
+Whenever the local script changes, replace the draft content and publish it again.
+Testing a draft in the Test pane performs real Azure operations, so use the same
+caution as a production job.
+
+## 6. Configure runbook parameters
+
+The runbook exposes these parameters:
+
+| Parameter | Required | Default | Purpose |
+|---|---:|---|---|
+| `ResourceGroup` | Yes | None | Target resource group for all deployed resources. |
+| `SubscriptionId` | No | Current identity context | Set this when the identity can access multiple subscriptions. |
+| `Location` | No | `uaenorth` | Azure region for the VM and network resources. |
+| `VmName` | No | `gpu-nv36-a10` | Stable VM name used across retries. |
+| `VmSize` | No | `Standard_NV36ads_A10_v5` | Requested Azure VM SKU. |
+| `OsType` | No | `windows` | `windows` or `linux`. |
+| `AdminUsername` | No | `azureuser` | Guest OS administrator username. |
+| `AdminPassword` | Windows | Empty | Required for Windows deployments. |
+| `AdminSshPublicKey` | Linux | Empty | Required for Linux deployments. |
+| `VnetName` | No | `<VmName>-vnet` | VNet created or reused by the template. |
+| `VnetAddressPrefix` | No | `10.10.0.0/16` | VNet address space. |
+| `SubnetPrefix` | No | `10.10.1.0/24` | Default subnet address prefix. |
+| `CreatePublicIp` | No | `true` | Creates and attaches a Standard public IP. |
+| `OsDiskType` | No | `Premium_LRS` | Managed OS disk storage type. |
+| `Tags` | No | Script defaults | Tags applied to all deployed resources. |
+| `TeamsWebhookUrl` | No | Empty | Sends success or terminal-failure notifications. |
+| `MaxBackoffSeconds` | No | `120` | Maximum throttling backoff in one job. |
+| `MaxThrottleRetries` | No | `2` | Maximum same-job throttling retries. |
+| `UseManagedIdentity` | No | `true` | Uses the Automation account managed identity. |
+| `TreatNoCapacityAsSuccess` | No | `true` | Keeps expected capacity misses from marking jobs Failed. |
+
+Leave `Tags` at its script default unless you know how to supply a PowerShell
+hashtable through the selected start method.
+
+Example Windows values:
+
+```text
+ResourceGroup              rg-gpu-uaenorth
+SubscriptionId             <SUBSCRIPTION_ID>
+Location                   uaenorth
+VmName                     gpu-nv36-a10
+VmSize                     Standard_NV36ads_A10_v5
+OsType                     windows
+AdminUsername              azureuser
+AdminPassword              <STRONG_UNIQUE_PASSWORD>
+CreatePublicIp             false
+UseManagedIdentity         true
+TreatNoCapacityAsSuccess   true
 ```
 
-**Option B — standalone loop.** One long-running process (e.g. in tmux or an
-Azure Container Instance):
+For Linux, set `OsType` to `linux`, leave `AdminPassword` empty, and provide the
+full SSH public key in `AdminSshPublicKey`.
+
+## 7. Test the runbook
+
+1. Open the published runbook and select **Start**.
+2. Enter `ResourceGroup` and the OS credential parameter.
+3. Set other parameters as required and select **OK**.
+4. Open the resulting job and review **Output**, **Errors**, and **All logs**.
+5. Confirm that the first job can authenticate and create resources in the target
+   resource group before adding a recurring schedule.
+
+Expected job states:
+
+| Outcome | Job state |
+|---|---|
+| VM deployed | Completed |
+| No regional capacity and `TreatNoCapacityAsSuccess=true` | Completed |
+| No regional capacity and `TreatNoCapacityAsSuccess=false` | Failed |
+| Quota, authorization, policy, template, or unknown error | Failed |
+
+Azure Automation marks a job Failed only when a terminating error escapes the
+runbook. This script throws terminal errors rather than relying on process exit
+codes.
+
+## 8. Create and link a schedule
+
+1. Open the published runbook.
+2. Select **Schedules > Add a schedule**.
+3. Select **Link a schedule to your runbook**.
+4. Select **Create a new schedule**.
+5. Choose **Recurring**, configure the start time and time zone, and set the
+   recurrence to every hour.
+6. Select **Configure parameters and run settings**.
+7. Enter the same tested parameter values, then select **OK**.
+8. Confirm the schedule is linked and enabled.
+
+The smallest native Azure Automation schedule interval is one hour. To attempt
+every 15 minutes, create four hourly schedules with start times offset by 15
+minutes, for example `00`, `15`, `30`, and `45` minutes past the hour. Avoid a
+shorter interval unless you add overlap protection or use an external scheduler
+such as Logic Apps.
+
+After the VM deploys successfully, disable every linked schedule immediately:
+
+1. Open **Automation account > Schedules**.
+2. Select each schedule.
+3. Set **Enabled** to **No**.
+
+## Security considerations
+
+- Prefer `CreatePublicIp=false` and connect through an existing private network,
+  Azure Bastion, or another controlled access path.
+- When `CreatePublicIp=true`, the embedded NSG permits RDP or SSH from `*`. This
+  is convenient for testing but too broad for production. Restrict the source
+  address in the script before production use.
+- `AdminPassword`, `AdminSshPublicKey`, and `TeamsWebhookUrl` are string runbook
+  parameters. Treat job-start and schedule parameter access as sensitive. Limit
+  Automation account access, never place real secrets in source control, and
+  prefer Key Vault or encrypted Automation assets for a hardened deployment.
+- Grant the managed identity Contributor only on the target resource group.
+- Rotate a Windows administrator password if it may have appeared in job input,
+  screenshots, shell history, or support logs.
+- Keep the runtime's Az package current, but test package upgrades before changing
+  the production runtime environment.
+
+## Troubleshooting
+
+### Job says Completed after no capacity
+
+This is expected when `TreatNoCapacityAsSuccess=true`. A capacity miss is the
+normal retry condition, and the next schedule starts another attempt. Set it to
+`false` if every capacity miss must appear as a Failed job.
+
+### `AuthorizationFailed`
+
+Confirm that:
+
+- The Automation account's system-assigned identity is enabled.
+- The correct identity has Contributor on the target resource group.
+- Role-assignment propagation has completed.
+- `SubscriptionId` points to the subscription containing the target group.
+
+### `InvalidTemplateDeployment` with policy violation
+
+This is not a capacity error. Open:
+
+1. **Target resource group > Deployments**.
+2. Select the failed `capacity-retry-...` deployment.
+3. Open **Deployment details** and **Operation details**.
+4. Identify the denied resource, policy assignment, and policy definition.
+
+Common denials include disallowed regions or SKUs, mandatory tags, public IP
+restrictions, approved image requirements, and NSG rules open to the internet.
+Change the runbook parameters or template to comply, or request a policy exemption.
+
+### `QuotaExceeded`
+
+Open **Subscriptions > Usage + quotas**, filter by the VM region and NVads A10 v5
+family, then request enough quota for the selected SKU. Quota approval does not
+guarantee physical capacity.
+
+### `SkuNotAvailable` or `AllocationFailed`
+
+The requested SKU currently cannot be allocated regionally. Leave the schedule
+enabled, try another supported VM size or region, or work with Microsoft support
+on a capacity request. This runbook intentionally does not sweep availability
+zones.
+
+### Missing Az cmdlet
+
+Open the linked Runtime Environment and verify that its Az package is installed.
+At minimum, `Az.Accounts` and `Az.Resources` must be available. Re-publish the
+runbook after changing its linked runtime environment.
+
+### The latest code does not run
+
+Azure Automation executes the Published version, not the Draft version. Save and
+publish after every edit, then start a new job.
+
+## Cleanup
+
+When the VM is no longer needed, disable the schedules first. If the target
+resource group is dedicated to this deployment, deleting it removes all resources:
+
 ```bash
-./deploy-with-retry.sh --resource-group rg-gpu-uaenorth --loop --interval 300 --teams-webhook "https://..."
+az group delete \
+  --name rg-gpu-uaenorth \
+  --yes \
+  --no-wait
 ```
 
-**Option C — Azure Automation runbook.** Import `deploy-with-retry.ps1` and run
-it on a 5-minute schedule using the account's **Managed Identity** (grant it
-Contributor on the RG). No external Bicep/parameter files are required.
+Do not delete a shared resource group. Remove only the resources owned by this
+deployment when other workloads use the same group.
 
-**Option D — Logic App (no code).** Deploy `logic-app-recurrence.json`, grant
-its managed identity Contributor on the RG, wire the Teams connection. Inline
-the compiled ARM JSON of the template (`az bicep build -f deploy-vm.bicep`) or
-host it as a `templateLink` blob. Keep `osType=windows` for the default image
-and set `adminPassword`; for Linux set `osType=linux` and provide
-`adminSshPublicKey`.
+## Microsoft documentation
 
-### 4. Deploy the backstop alert (recommended, once)
-```bash
-az deployment sub create \
-  --location uaenorth \
-  --template-file activity-log-alert.bicep \
-  --parameters resourceGroupName=rg-gpu-uaenorth \
-               notificationEmails='["owais.ahmed@microsoft.com"]' \
-               teamsWebhookUrl="https://..."
-```
-
-### 5. Turn it off after success
-Once you're notified, **disable the schedule** (remove the cron line / disable
-the runbook schedule / turn off the Logic App) so it stops attempting.
-
----
-
-## Interval & throttling guidance
-
-A single VM deployment is only a handful of **write** operations. Azure's
-current per-subscription write budget is a token bucket of **200** with a refill
-of **10 tokens/second** (≈600 writes/minute), scoped per subscription, per
-service principal, per region. Even attempting **every minute** sits at low
-single-digit percent of that.
-
-- **Recommended interval: every 5 minutes.** More attempts than a 30-min poll,
-  zero throttling risk, and no overlap with the time each attempt takes to fail.
-- Going below ~5 min gives little benefit — capacity churns over minutes-to-hours,
-  not seconds — and risks **background-job throttling** (a separate limit that
-  trips on high-frequency deployment activity).
-- Use a **dedicated service principal / managed identity** so this gets its own
-  token budget.
-- The wrapper already backs off on `429` and honors the retry signal.
-
----
-
-## A stronger alternative: On-Demand Capacity Reservation (ODCR)
-
-If you want a *guarantee* once capacity is caught (instead of racing other
-customers each cycle), retry the **capacity reservation** rather than the VM.
-A successful reservation holds the capacity for you until you deploy:
-
-```bash
-az capacity reservation group create -g rg-gpu-uaenorth -n crg-uaenorth -l uaenorth --zones 1 2 3
-az capacity reservation create -g rg-gpu-uaenorth \
-  --capacity-reservation-group crg-uaenorth \
-  -n cr-nv36 --sku Standard_NV36ads_A10_v5 --capacity 1 --zone 1
-```
-Swap the template-deploy line in the wrapper for the reservation-create call.
-The reservation request itself still needs capacity to exist, so you keep
-retrying — but success is durable. For a constrained GPU SKU in a single region,
-also open a **capacity request** through support / your account team for the
-durable fix.
-
----
-
-## Cleanup behavior
-
-Because deployments run in `Incremental` mode with stable resource names,
-repeated failures **do not** create duplicate or orphaned resources. If you
-abandon the effort, delete the resource group to remove everything:
-```bash
-az group delete -n rg-gpu-uaenorth --yes --no-wait
-```
+- [Create an Azure Automation account](https://learn.microsoft.com/azure/automation/quickstarts/create-azure-automation-account-portal)
+- [Use a system-assigned managed identity](https://learn.microsoft.com/azure/automation/enable-managed-identity-for-automation)
+- [Manage Runtime Environments and linked runbooks](https://learn.microsoft.com/azure/automation/manage-runtime-environment)
+- [Manage Azure Automation runbooks](https://learn.microsoft.com/azure/automation/manage-runbooks)
+- [Manage Azure Automation schedules](https://learn.microsoft.com/azure/automation/shared-resources/schedules)
+- [Azure RBAC role assignments](https://learn.microsoft.com/azure/role-based-access-control/role-assignments-portal-managed-identity)
