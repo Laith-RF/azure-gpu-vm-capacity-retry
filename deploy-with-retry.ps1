@@ -3,9 +3,9 @@
     All-in-one capacity-retry VM deployment script for Azure Automation.
 
 .DESCRIPTION
-    Self-contained runbook script: embeds the ARM template, sweeps zones for
-    capacity, classifies retryable vs terminal failures, and optionally sends
-    Teams notifications.
+  Self-contained runbook script: embeds the ARM template, attempts a regional
+  deployment, classifies retryable vs terminal failures, and optionally sends
+  Teams notifications.
 
     Default OS is Windows Server 2022 Azure Edition. Linux is optional via -OsType linux.
 #>
@@ -28,16 +28,15 @@ param(
     [string]$OsDiskType = 'Premium_LRS',
     [hashtable]$Tags = @{ workload = 'gpu-capacity-retry'; managedBy = 'deploy-with-retry' },
     [string]$TeamsWebhookUrl = '',
-    [string[]]$ZonesToTry = @('1', '2', '3', ''),
     [int]$MaxBackoffSeconds = 120,
-    [int]$MaxThrottleRetriesPerZone = 2,
+    [int]$MaxThrottleRetries = 2,
     [bool]$UseManagedIdentity = $true,
     [bool]$TreatNoCapacityAsSuccess = $true
 )
 
 $ErrorActionPreference = 'Stop'
 
-$AllocationErrors = 'AllocationFailed|ZonalAllocationFailed|OverconstrainedAllocationRequest|SkuNotAvailable|NotAvailableForSubscription'
+$AllocationErrors = 'AllocationFailed|OverconstrainedAllocationRequest|SkuNotAvailable|NotAvailableForSubscription'
 $TerminalErrors   = 'QuotaExceeded|OperationNotAllowed.*[Qq]uota|AuthorizationFailed|InvalidTemplate|InvalidParameter|ImageNotFound|SubscriptionNotRegistered'
 $ThrottleErrors   = '429|TooManyRequests|excessive volume of traffic'
 
@@ -84,7 +83,6 @@ function Get-DeploymentTemplateJson {
     "location": { "type": "string", "defaultValue": "uaenorth" },
     "vmSize": { "type": "string", "defaultValue": "Standard_NV36ads_A10_v5" },
     "osType": { "type": "string", "defaultValue": "windows", "allowedValues": ["windows", "linux"] },
-    "zone": { "type": "string", "defaultValue": "", "allowedValues": ["", "1", "2", "3"] },
     "adminUsername": { "type": "string", "defaultValue": "azureuser" },
     "adminPassword": { "type": "securestring", "defaultValue": "" },
     "adminSshPublicKey": { "type": "securestring", "defaultValue": "" },
@@ -162,7 +160,6 @@ function Get-DeploymentTemplateJson {
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
       "sku": { "name": "Standard" },
-      "zones": "[if(empty(parameters('zone')), null(), createArray(parameters('zone')))]",
       "properties": { "publicIPAllocationMethod": "Static" }
     },
     {
@@ -194,7 +191,6 @@ function Get-DeploymentTemplateJson {
       "name": "[parameters('vmName')]",
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
-      "zones": "[if(empty(parameters('zone')), null(), createArray(parameters('zone')))]",
       "properties": {
         "hardwareProfile": { "vmSize": "[parameters('vmSize')]" },
         "storageProfile": {
@@ -219,14 +215,12 @@ function Get-DeploymentTemplateJson {
 }
 
 function New-TemplateParameterObject {
-    param([string]$Zone)
     $effectiveVnetName = if ([string]::IsNullOrWhiteSpace($VnetName)) { "$VmName-vnet" } else { $VnetName }
     @{
         vmName = $VmName
         location = $Location
         vmSize = $VmSize
         osType = $OsType
-        zone = $Zone
         adminUsername = $AdminUsername
         adminPassword = $AdminPassword
         adminSshPublicKey = $AdminSshPublicKey
@@ -258,20 +252,19 @@ if (-not [string]::IsNullOrWhiteSpace($SubscriptionId)) {
 
 $script:LastFailureDetail = ''
 
-function Invoke-ZoneAttempt {
-    param([string]$Zone, [string]$TemplateFile)
-    $zoneLabel = if ([string]::IsNullOrEmpty($Zone)) { 'regional' } else { $Zone }
-    $depName = "capacity-retry-$VmName-z$zoneLabel-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
-    Write-Log "Attempting deploy: vm=$VmName size=$VmSize os=$OsType zone=$zoneLabel rg=$ResourceGroup"
+function Invoke-RegionalAttempt {
+  param([string]$TemplateFile)
+  $depName = "capacity-retry-$VmName-regional-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+  Write-Log "Attempting regional deploy: vm=$VmName size=$VmSize os=$OsType location=$Location rg=$ResourceGroup"
     try {
         New-AzResourceGroupDeployment `
             -ResourceGroupName $ResourceGroup `
             -Name $depName `
             -TemplateFile $TemplateFile `
-            -TemplateParameterObject (New-TemplateParameterObject -Zone $Zone) `
+            -TemplateParameterObject (New-TemplateParameterObject) `
             -Mode Incremental `
             -ErrorAction Stop | Out-Null
-        Write-Log "SUCCESS in zone=$zoneLabel."
+          Write-Log "SUCCESS in region=$Location."
         return 0
     } catch {
         $errorMessages = @()
@@ -305,11 +298,11 @@ function Invoke-ZoneAttempt {
             $msg = 'Unknown deployment failure. No error details were returned.'
         }
 
-        if ($msg -match $ThrottleErrors)   { Write-Log "THROTTLED in zone=$zoneLabel. Details: $msg"; return 100 }
-        if ($msg -match $TerminalErrors)   { $script:LastFailureDetail = "zone=$zoneLabel | $msg"; Write-Log "TERMINAL error in zone=${zoneLabel}: $msg"; return 1 }
-        if ($msg -match $AllocationErrors) { Write-Log "No capacity in zone=$zoneLabel (retryable)."; return 75 }
-        $script:LastFailureDetail = "zone=$zoneLabel | $msg"
-        Write-Log "UNKNOWN error in zone=$zoneLabel (treating as terminal): $msg"
+        if ($msg -match $ThrottleErrors)   { Write-Log "THROTTLED in region=$Location. Details: $msg"; return 100 }
+        if ($msg -match $TerminalErrors)   { $script:LastFailureDetail = "region=$Location | $msg"; Write-Log "TERMINAL error in region=${Location}: $msg"; return 1 }
+        if ($msg -match $AllocationErrors) { Write-Log "No capacity in region=$Location (retryable)."; return 75 }
+        $script:LastFailureDetail = "region=$Location | $msg"
+        Write-Log "UNKNOWN error in region=$Location (treating as terminal): $msg"
         return 1
     }
 }
@@ -317,38 +310,34 @@ function Invoke-ZoneAttempt {
 function Invoke-Cycle {
     param([string]$TemplateFile)
 
-    foreach ($zone in $ZonesToTry) {
-        $backoff = 30
-        $throttleRetries = 0
-        while ($true) {
-            $r = Invoke-ZoneAttempt -Zone $zone -TemplateFile $TemplateFile
-            switch ($r) {
-                0   { return 0 }
-                100 {
-                    $throttleRetries++
-                    if ($throttleRetries -gt $MaxThrottleRetriesPerZone) {
-                        $script:LastFailureDetail = "zone=$zone | Throttling exceeded retry limit ($MaxThrottleRetriesPerZone)."
-                        Write-Log "THROTTLED in zone=$zone and exceeded retry limit ($MaxThrottleRetriesPerZone)."
-                        return 1
-                    }
-                    Write-Log "Backing off ${backoff}s due to throttling."
-                    Start-Sleep -Seconds $backoff
-                    $backoff = [Math]::Min($backoff * 2, $MaxBackoffSeconds)
-                    continue
+  $backoff = 30
+  $throttleRetries = 0
+  while ($true) {
+    $r = Invoke-RegionalAttempt -TemplateFile $TemplateFile
+    switch ($r) {
+      0   { return 0 }
+      100 {
+        $throttleRetries++
+        if ($throttleRetries -gt $MaxThrottleRetries) {
+          $script:LastFailureDetail = "region=$Location | Throttling exceeded retry limit ($MaxThrottleRetries)."
+          Write-Log "THROTTLED in region=$Location and exceeded retry limit ($MaxThrottleRetries)."
+          return 1
                 }
-                1   { return 1 }
-                75  { break }
+        Write-Log "Backing off ${backoff}s due to throttling."
+        Start-Sleep -Seconds $backoff
+        $backoff = [Math]::Min($backoff * 2, $MaxBackoffSeconds)
+        continue
             }
-            break
+      1   { return 1 }
+      75  { return 75 }
         }
     }
-    return 75
 }
 
 $templatePath = Join-Path $env:TEMP "capacity-retry-template-$([Guid]::NewGuid().ToString('N')).json"
 Set-Content -Path $templatePath -Value (Get-DeploymentTemplateJson) -Encoding UTF8
 
-Write-Log "Starting capacity-retry deploy. Single-cycle mode. Zones='$($ZonesToTry -join ',')'"
+Write-Log "Starting regional capacity-retry deploy. Single-cycle mode. Location='$Location'"
 
 try {
     $result = Invoke-Cycle -TemplateFile $templatePath
@@ -356,26 +345,29 @@ try {
         $text = "VM **$VmName** ($VmSize, $OsType) deployed successfully in $Location at $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC. Resource group: $ResourceGroup."
         Write-Log $text
         Send-TeamsNotification -Title 'VM deployment SUCCEEDED' -Text $text -Color '2EB886'
-        exit 0
+      return
     }
 
     if ($result -eq 1) {
         $text = "Capacity-retry for **$VmName** stopped on a terminal error (quota, auth, template, or unknown). Manual review needed."
         Write-Log $text
+      $failureMessage = $text
         if (-not [string]::IsNullOrWhiteSpace($script:LastFailureDetail)) {
             Write-Log "Failure detail: $($script:LastFailureDetail)"
+        $failureMessage = "$text Failure detail: $($script:LastFailureDetail)"
         }
         Send-TeamsNotification -Title 'VM deployment STOPPED (needs attention)' -Text $text -Color 'D7263D'
-        exit 1
+      throw $failureMessage
     }
 
     if ($TreatNoCapacityAsSuccess) {
-        Write-Log 'No capacity this cycle. Exiting 0 so scheduled runbooks stay healthy.'
-        exit 0
+      Write-Log 'No capacity this cycle. Completing successfully so scheduled runbooks stay healthy.'
+      return
     }
 
-    Write-Log 'No capacity this cycle. Exiting 75 for the scheduler to re-invoke.'
-    exit 75
+    $failureMessage = "No capacity for VM $VmName ($VmSize) in region $Location this cycle."
+    Write-Log $failureMessage
+    throw $failureMessage
 } finally {
     if (Test-Path -Path $templatePath) {
         Remove-Item -Path $templatePath -Force
