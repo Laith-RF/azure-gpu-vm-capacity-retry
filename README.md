@@ -7,8 +7,6 @@ prerequisites without starting a VM deployment.
 
 [![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FLaith-RF%2Fazure-gpu-vm-capacity-retry%2Fmain%2Fazuredeploy.json)
 
-**The button uses the published `main` branch, not your local checkout or a feature
-branch. Both template and updated script must be published there before using it.**
 It opens the standard Azure portal custom-deployment form; nothing deploys until
 you review and create the deployment.
 
