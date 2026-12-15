@@ -209,6 +209,8 @@ Check **Subscriptions > Usage + quotas** in the Azure portal before scheduling t
 runbook. Also review policy assignments because a policy denial is a terminal
 configuration error, not a capacity shortage.
 
+**If a manual deployment is preferred, follow the steps below:**
+
 ## 1. Create the target resource group
 
 The target resource group receives the VM, VNet, NSG, NIC, disk, and optional
