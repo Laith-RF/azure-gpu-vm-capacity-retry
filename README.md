@@ -514,6 +514,35 @@ Common denials include disallowed regions or SKUs, mandatory tags, public IP
 restrictions, approved image requirements, and NSG rules open to the internet.
 Change the runbook parameters or template to comply, or request a policy exemption.
 
+### Compute preflight error followed by deployment lookup `404`
+
+`Microsoft.Compute/virtualMachines ... reported preflight validation errors`
+means Compute rejected the request before deployment began. A deployment record
+may never have been created, so the subsequent `404` is a diagnostic lookup
+result, **not the original VM failure**. Inspect the target group's **Activity
+log**, including the failed event's JSON/error details, rather than expecting an
+entry under **Deployments**. Use the job's UTC timestamp and tracking ID to
+correlate events.
+
+Earlier runbook versions used `New-AzResourceGroupDeployment -ErrorAction Stop`.
+Az writes the outer `InvalidTemplateDeployment` error **before** its separate
+inner errors, so that setting interrupted diagnostics at the wrapper. The updated
+runbook captures all those records privately, redacts known secrets, then
+classifies them together. A known missing deployment record skips the redundant
+operation lookup. This is a diagnostic-capture fix, not a bypass of Compute
+validation or proof of a capacity shortage.
+
+To update an existing Automation account, disable linked schedules and wait for
+active jobs to finish. Replace the runbook content with the latest
+[`deploy-with-retry.ps1`](deploy-with-retry.ps1), keep the PowerShell 7.4 runtime,
+then **Save** and **Publish**. Updating GitHub alone does not refresh an already
+published Automation runbook. No new account or credential is needed. When ready
+for a real VM attempt, start the published runbook with the same tested parameters
+and inspect the inner error codes in its Warning output. Only re-enable schedules
+after resolving terminal errors. If Azure still supplies only the wrapper, use
+the Activity log or provide Microsoft support with the tracking ID and UTC time;
+the underlying rejection cannot be inferred safely from that wrapper alone.
+
 ### `QuotaExceeded`
 
 Open **Subscriptions > Usage + quotas**, filter by the VM region and NVads A10 v5
@@ -571,7 +600,8 @@ powershell -NoProfile -File .\tests\Test-DeployWithRetry.ps1
 
 They exercise the runbook without loading Az or calling Azure, parse both ARM
 templates, check expression delimiters, setup dependencies, secret boundaries,
-schedule opt-in behavior, parameter names/serialization, and the portal link.
+schedule opt-in behavior, parameter names/serialization, the wrapper-first Az
+preflight error stream, and the portal link.
 Windows PowerShell 5.1 is sufficient for these offline checks; **the deployed
 runtime is PowerShell 7.4**. These checks do not prove Azure deployment success,
 SKU capacity, credentials, RBAC propagation or policy compliance. No live Azure
@@ -580,6 +610,7 @@ there is no Bicep compilation step.
 
 ## Microsoft documentation
 
+- [Find validation/preflight errors in Activity log](https://learn.microsoft.com/azure/azure-resource-manager/troubleshooting/find-error-code)
 - [Deploy to Azure button and private template hosting](https://learn.microsoft.com/azure/azure-resource-manager/templates/deploy-to-azure-button)
 - [Runtime Environment creation and published-runbook REST examples](https://learn.microsoft.com/azure/automation/manage-runtime-environment)
 - [Automation ARM resource reference (2024-10-23)](https://learn.microsoft.com/azure/templates/microsoft.automation/2024-10-23/automationaccounts)

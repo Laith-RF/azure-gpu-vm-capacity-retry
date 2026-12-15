@@ -51,6 +51,7 @@ function Reset-Mocks {
     $script:diagnosticJson = '{"properties":{}}'
     $script:operations = @()
     $script:diagnosticUnavailable = $false
+    $script:diagnosticStatusCode = 200
     $script:diagnosticCalls = 0
     $script:notifyFails = $false
     $script:notifications = 0
@@ -79,7 +80,7 @@ function Invoke-AzRestMethod {
     param($Path, $Method, $DefaultProfile)
     $script:diagnosticCalls++
     if ($script:diagnosticUnavailable) { throw 'Synthetic missing deployment record.' }
-    return [pscustomobject]@{ StatusCode = 200; Content = $script:diagnosticJson }
+    return [pscustomobject]@{ StatusCode = $script:diagnosticStatusCode; Content = $script:diagnosticJson }
 }
 
 function Get-AzResourceGroupDeploymentOperation {
@@ -104,6 +105,26 @@ function New-AzResourceGroupDeployment {
             throw (New-TestError '{"error":{"code":"InvalidTemplateDeployment","details":[{"code":"AllocationFailed","message":"No capacity."}]}}')
         }
         'Terminal' { throw (New-TestError '{"error":{"code":"QuotaExceeded","message":"Quota exceeded."}}') }
+        'PreflightCapacity' {
+            Write-Error 'Code=InvalidTemplateDeployment; Message=Compute reported preflight validation errors. See inner errors for details.'
+            Write-Error 'Code=AllocationFailed; Message=No capacity for this SKU.'
+            throw 'The deployment validation failed.'
+        }
+        'PreflightMixed' {
+            Write-Error 'Code=InvalidTemplateDeployment; Message=Compute reported preflight validation errors.'
+            Write-Error 'Code=AllocationFailed; Message=No capacity for this SKU.'
+            Write-Error 'Code=OperationNotAllowed; Message=Regional vCPU quota exceeded.'
+            throw 'The deployment validation failed.'
+        }
+        'PreflightSecret' {
+            Write-Error 'Code=InvalidTemplateDeployment; Message=See inner errors for details.'
+            Write-Error "Code=InvalidParameter; Message=Rejected supplied value $($script:assetCredential.GetNetworkCredential().Password)."
+            throw 'The deployment validation failed.'
+        }
+        'NonTerminatingErrors' {
+            Write-Error 'Code=InvalidParameter; Message=An error was reported despite the returned state.'
+            return [pscustomobject]@{ ProvisioningState = 'Succeeded' }
+        }
         default { return [pscustomobject]@{ ProvisioningState = $outcome } }
     }
 }
@@ -311,6 +332,49 @@ Invoke-Test 'Unexpected provisioning state is not success' {
     $script:outcomes.Enqueue('Failed')
     $result = Invoke-Cycle 'offline.json' @{} $testContext
     Assert-True ($result.Status -eq 'Terminal') 'Failed deployment was reported as success.'
+}
+
+Invoke-Test 'Wrapper-first Az preflight stream preserves the later capacity code' {
+    $script:outcomes.Enqueue('PreflightCapacity')
+    $script:diagnosticStatusCode = 404
+    $result = Invoke-RegionalAttempt 'offline.json' @{} $testContext
+    Assert-True ($result.Status -eq 'NoCapacity' -and
+        $result.Detail.Contains('AllocationFailed')) 'ErrorAction Stop lost the separate inner validation error.'
+}
+
+Invoke-Test 'All separate preflight errors are inspected and quota wins over capacity' {
+    $script:outcomes.Enqueue('PreflightMixed')
+    $script:diagnosticStatusCode = 404
+    $result = Invoke-RegionalAttempt 'offline.json' @{} $testContext
+    Assert-True ($result.Status -eq 'Terminal' -and
+        $result.Detail.Contains('OperationNotAllowed') -and
+        $result.Detail.Contains('Regional vCPU quota exceeded')) 'A later terminal validation error was lost.'
+}
+
+Invoke-Test 'Captured nonterminating errors cannot produce a successful result' {
+    $script:outcomes.Enqueue('NonTerminatingErrors')
+    $result = Invoke-RegionalAttempt 'offline.json' @{} $testContext
+    Assert-True ($result.Status -eq 'Terminal' -and
+        $result.Detail.Contains('InvalidParameter')) 'A reported deployment error was ignored.'
+}
+
+Invoke-Test 'Absent preflight deployment skips the impossible operation lookup' {
+    $script:diagnosticStatusCode = 404
+    $failure = New-TestError 'Code=InvalidTemplateDeployment; Message=Compute rejected preflight.'
+    $result = Get-DeploymentFailure $failure 'offline' $testContext
+    Assert-True ($result.Status -eq 'Terminal' -and
+        $result.Detail.Contains('Compute rejected preflight')) 'Missing preflight details were guessed or overwritten.'
+    Assert-True ($script:diagnosticCalls -eq 1) 'Operations were queried for a deployment known not to exist.'
+}
+
+Invoke-Test 'Preflight inner errors are redacted before reaching any output stream' {
+    $script:outcomes.Enqueue('PreflightSecret')
+    $AdminPassword = ''
+    $AdminCredentialAssetName = 'offline-credential'
+    $records = @(try { Invoke-CapacityRetryRunbook 2>&1 3>&1 4>&1 } catch { $_.Exception.Message })
+    $text = $records | Out-String
+    Assert-True ($text.Contains('InvalidParameter') -and $text.Contains('[REDACTED]')) 'Redacted inner error was not surfaced.'
+    Assert-True (-not $text.Contains('asset-test-password')) 'The raw Az error stream exposed the credential.'
 }
 
 Invoke-Test 'Private access remains the default' {

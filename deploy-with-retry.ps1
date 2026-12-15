@@ -159,7 +159,8 @@ function Get-DeploymentFailure {
     param(
         [System.Management.Automation.ErrorRecord]$Failure,
         [string]$DeploymentName,
-        $Context
+        $Context,
+        [System.Management.Automation.ErrorRecord[]]$AdditionalErrors = @()
     )
 
     $codes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -169,26 +170,29 @@ function Get-DeploymentFailure {
     $throttleCodes = @('TooManyRequests', 'Throttled', 'Throttling')
     $wrapperCodes = @('InvalidTemplateDeployment', 'DeploymentFailed', 'ResourceDeploymentFailure', 'ResourceOperationFailure')
 
-    Add-ErrorEvidence -Node $Failure.ErrorDetails.Message -Codes $codes -Messages $messages
-    $exception = $Failure.Exception
-    for ($i = 0; $null -ne $exception -and $i -lt 10; $i++) {
-        Add-ErrorEvidence -Node $exception.Message -Codes $codes -Messages $messages
-        Add-ErrorEvidence -Node (Get-ObjectProperty $exception 'Body') -Codes $codes -Messages $messages
-        $response = Get-ObjectProperty $exception 'Response'
-        $status = Get-ObjectProperty $response 'StatusCode'
-        if ($null -ne $status) { $httpStatuses.Add([int]$status) }
-        $content = Get-ObjectProperty $response 'Content'
-        if ($content -is [string]) {
-            Add-ErrorEvidence -Node $content -Codes $codes -Messages $messages
-        } elseif ($null -ne $content -and $null -ne $content.PSObject.Methods['ReadAsStringAsync']) {
-            try {
-                $body = $content.ReadAsStringAsync().GetAwaiter().GetResult()
-                Add-ErrorEvidence -Node $body -Codes $codes -Messages $messages
-            } catch {
-                Write-Log "Could not read the error response body: $($_.Exception.Message)" -Warning
+    foreach ($record in (@($Failure) + @($AdditionalErrors))) {
+        if ($null -eq $record) { continue }
+        Add-ErrorEvidence -Node $record.ErrorDetails.Message -Codes $codes -Messages $messages
+        $exception = $record.Exception
+        for ($i = 0; $null -ne $exception -and $i -lt 10; $i++) {
+            Add-ErrorEvidence -Node $exception.Message -Codes $codes -Messages $messages
+            Add-ErrorEvidence -Node (Get-ObjectProperty $exception 'Body') -Codes $codes -Messages $messages
+            $response = Get-ObjectProperty $exception 'Response'
+            $status = Get-ObjectProperty $response 'StatusCode'
+            if ($null -ne $status) { $httpStatuses.Add([int]$status) }
+            $content = Get-ObjectProperty $response 'Content'
+            if ($content -is [string]) {
+                Add-ErrorEvidence -Node $content -Codes $codes -Messages $messages
+            } elseif ($null -ne $content -and $null -ne $content.PSObject.Methods['ReadAsStringAsync']) {
+                try {
+                    $body = $content.ReadAsStringAsync().GetAwaiter().GetResult()
+                    Add-ErrorEvidence -Node $body -Codes $codes -Messages $messages
+                } catch {
+                    Write-Log "Could not read the error response body: $($_.Exception.Message)" -Warning
+                }
             }
+            $exception = $exception.InnerException
         }
-        $exception = $exception.InnerException
     }
 
     $initialCauses = @($codes | Where-Object { $_ -notin $wrapperCodes })
@@ -197,32 +201,39 @@ function Get-DeploymentFailure {
 
     # Avoid extra ARM requests when the original error is already pure throttling.
     if (-not $onlyThrottle) {
+        $lookupOperations = $true
         # Preflight failures may have no deployment record or resource operations.
         try {
             $group = [Uri]::EscapeDataString($ResourceGroup)
             $subscription = [Uri]::EscapeDataString($Context.Subscription.Id)
             $path = "/subscriptions/$subscription/resourceGroups/$group/providers/Microsoft.Resources/deployments/${DeploymentName}?api-version=2022-09-01"
             $response = Invoke-AzRestMethod -Path $path -Method GET -DefaultProfile $Context -ErrorAction Stop
-            if ([int]$response.StatusCode -ne 200) {
+            if ([int]$response.StatusCode -eq 404) {
+                $lookupOperations = $false
+                Write-Log 'No deployment record exists (HTTP 404); preflight can reject a request before a record is created. Using captured cmdlet errors.'
+            } elseif ([int]$response.StatusCode -ne 200) {
                 throw "Deployment diagnostic lookup returned HTTP $($response.StatusCode)."
+            } else {
+                $deployment = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
+                Add-ErrorEvidence -Node $deployment.properties.error -Codes $codes -Messages $messages
             }
-            $deployment = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
-            Add-ErrorEvidence -Node $deployment.properties.error -Codes $codes -Messages $messages
         } catch {
             Write-Log "Deployment error lookup unavailable: $($_.Exception.Message)" -Warning
         }
 
-        try {
-            $operations = @(Get-AzResourceGroupDeploymentOperation `
-                -ResourceGroupName $ResourceGroup -DeploymentName $DeploymentName `
-                -DefaultProfile $Context -ErrorAction Stop)
-            foreach ($operation in $operations) {
-                if ($operation.Properties.ProvisioningState -eq 'Failed') {
-                    Add-ErrorEvidence -Node $operation.Properties.StatusMessage -Codes $codes -Messages $messages
+        if ($lookupOperations) {
+            try {
+                $operations = @(Get-AzResourceGroupDeploymentOperation `
+                    -ResourceGroupName $ResourceGroup -DeploymentName $DeploymentName `
+                    -DefaultProfile $Context -ErrorAction Stop)
+                foreach ($operation in $operations) {
+                    if ($operation.Properties.ProvisioningState -eq 'Failed') {
+                        Add-ErrorEvidence -Node $operation.Properties.StatusMessage -Codes $codes -Messages $messages
+                    }
                 }
+            } catch {
+                Write-Log "Deployment operation lookup unavailable: $($_.Exception.Message)" -Warning
             }
-        } catch {
-            Write-Log "Deployment operation lookup unavailable: $($_.Exception.Message)" -Warning
         }
     }
 
@@ -437,11 +448,18 @@ function Invoke-RegionalAttempt {
     $namePart = $VmName.Substring(0, [Math]::Min(32, $VmName.Length))
     $deploymentName = "capacity-retry-$namePart-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
     Write-Log "Deploying: name=$deploymentName vm=$VmName size=$VmSize os=$OsType region=$Location rg=$ResourceGroup"
+    $deploymentErrors = @()
     try {
+        # Az emits a preflight wrapper before its inner errors. Stop would discard
+        # the later details; capture the full stream and surface only redacted text.
         $deployment = New-AzResourceGroupDeployment `
             -ResourceGroupName $ResourceGroup -Name $deploymentName `
             -TemplateFile $TemplateFile -TemplateParameterObject $TemplateParameters `
-            -Mode Incremental -DefaultProfile $Context -ErrorAction Stop
+            -Mode Incremental -DefaultProfile $Context `
+            -ErrorAction Continue -ErrorVariable deploymentErrors 2>$null
+        if ($deploymentErrors.Count -gt 0) {
+            throw 'Azure deployment reported errors; inspecting captured error records.'
+        }
         if ($deployment.ProvisioningState -ne 'Succeeded') {
             throw "Deployment returned unexpected provisioning state '$($deployment.ProvisioningState)'."
         }
@@ -452,7 +470,8 @@ function Invoke-RegionalAttempt {
             Detail = "VM $VmName deployed successfully in $Location."
         }
     } catch {
-        $failure = Get-DeploymentFailure -Failure $_ -DeploymentName $deploymentName -Context $Context
+        $failure = Get-DeploymentFailure -Failure $_ -DeploymentName $deploymentName `
+            -Context $Context -AdditionalErrors $deploymentErrors
         Write-Log "$($failure.Status): deployment=$deploymentName. $($failure.Detail)" -Warning
         return $failure
     }
