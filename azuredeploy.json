@@ -1,0 +1,265 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "description": "Provisions capacity-retry Automation in the selected dedicated target resource group. Does not start a job. Scheduling is opt-in."
+  },
+  "parameters": {
+    "automationAccountName": {
+      "type": "string",
+      "defaultValue": "[format('aa-capacity-{0}', uniqueString(resourceGroup().id))]",
+      "minLength": 6,
+      "maxLength": 50,
+      "metadata": { "description": "Name of a new, dedicated Automation account. Reuse this name when updating." }
+    },
+    "automationLocation": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": { "description": "Public Azure region supporting Automation PowerShell 7.4 Runtime Environments; can differ from VM location." }
+    },
+    "azPackageVersion": {
+      "type": "string",
+      "defaultValue": "12.3.0",
+      "metadata": { "description": "Automation-supported default Az package version. Includes Az.Accounts and Az.Resources. Test before upgrading." }
+    },
+    "runbookContentUri": {
+      "type": "string",
+      "defaultValue": "https://raw.githubusercontent.com/Laith-RF/azure-gpu-vm-capacity-retry/main/deploy-with-retry.ps1",
+      "metadata": { "description": "Public HTTPS raw script URL retrievable by Azure Automation without GitHub login. Prefer an immutable commit URL. Do not put tokens/SAS here; use privateRunbookContentUri instead." }
+    },
+    "privateRunbookContentUri": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": { "description": "Optional read-only, time-limited HTTPS blob SAS URL for private script content. Overrides runbookContentUri. Never use a GitHub token." }
+    },
+    "vmLocation": {
+      "type": "string",
+      "defaultValue": "uaenorth",
+      "metadata": { "description": "VM/network region with approved quota and an allowed SKU. No zone is specified." }
+    },
+    "vmName": {
+      "type": "string",
+      "defaultValue": "gpu-nv36-a10",
+      "minLength": 1,
+      "maxLength": 15,
+      "metadata": { "description": "Stable VM/computer name: letters, digits and interior hyphens; not digits only. Template limits both OS types to 15 characters." }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_NV36ads_A10_v5",
+      "metadata": { "description": "VM SKU. Default needs 36 NVads A10 v5 family vCPUs and regional total vCPU quota. Quota does not guarantee capacity." }
+    },
+    "osType": {
+      "type": "string",
+      "defaultValue": "windows",
+      "allowedValues": ["windows", "linux"],
+      "metadata": { "description": "Windows Server 2022 Azure Edition or Ubuntu Server 24.04 LTS." }
+    },
+    "adminUsername": {
+      "type": "string",
+      "defaultValue": "azureuser",
+      "minLength": 1,
+      "metadata": { "description": "Guest administrator name. Windows stores this together with the password in an encrypted Automation credential." }
+    },
+    "adminPassword": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": { "description": "REQUIRED for Windows: strong unique Azure-compliant password (12-123 characters). Leave empty for Linux. Stored only in an encrypted Automation credential, never in schedule inputs." }
+    },
+    "adminSshPublicKey": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": { "description": "REQUIRED for Linux: complete SSH public key, not the private key. Leave empty for Windows." }
+    },
+    "createPublicIp": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": { "description": "Opt in to a billable Standard public IP when the runbook runs. Requires an explicit trusted admin source IP/CIDR." }
+    },
+    "adminSourceAddressPrefix": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": { "description": "Trusted single IP or CIDR for RDP/SSH. Required for public access; wildcard, service tags and /0 are rejected by the runbook. Empty creates no explicit admin allow rule." }
+    },
+    "enableSchedule": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": { "description": "BILLABLE VM ATTEMPTS: opt in to an hourly recurring schedule. False creates no schedule/binding and never starts a job. False does NOT delete or disable an existing schedule on incremental redeployment." }
+    },
+    "scheduleStartUtc": {
+      "type": "string",
+      "defaultValue": "[dateTimeAdd(utcNow(), 'PT2H')]",
+      "metadata": { "description": "Future UTC ISO 8601 start, e.g. 2027-01-15T12:00:00Z. Must still be at least 5 minutes ahead when Azure creates the schedule; allow runtime provisioning and RBAC propagation time." }
+    },
+    "scheduleIntervalHours": {
+      "type": "int",
+      "defaultValue": 1,
+      "minValue": 1,
+      "maxValue": 24,
+      "metadata": { "description": "Hours between attempts. Do not overlap jobs targeting the same VM; no distributed lock or automatic schedule shutdown is implemented." }
+    },
+    "jobScheduleId": {
+      "type": "string",
+      "defaultValue": "[newGuid()]",
+      "metadata": { "description": "Fresh GUID for a new job-schedule binding. Before redeploying a linked schedule, disable it and unlink its old binding. Never reuse a previous GUID, even after deleting its binding." }
+    }
+  },
+  "functions": [
+    {
+      "namespace": "runbook",
+      "members": {
+        "serializeArgument": {
+          "parameters": [{ "name": "singleValue", "type": "array" }],
+          "output": {
+            "type": "string",
+            "value": "[substring(string(parameters('singleValue')), 1, sub(length(string(parameters('singleValue'))), 2))]"
+          }
+        }
+      }
+    }
+  ],
+  "variables": {
+    "runbookName": "deploy-with-retry",
+    "runtimeName": "PowerShell-74-Az",
+    "credentialName": "vm-admin",
+    "scheduleName": "capacity-retry-hourly",
+    "contributorRoleId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')]",
+    "runbookParameters": {
+      "ResourceGroup": "[runbook.serializeArgument(createArray(resourceGroup().name))]",
+      "SubscriptionId": "[runbook.serializeArgument(createArray(subscription().subscriptionId))]",
+      "Location": "[runbook.serializeArgument(createArray(parameters('vmLocation')))]",
+      "VmName": "[runbook.serializeArgument(createArray(parameters('vmName')))]",
+      "VmSize": "[runbook.serializeArgument(createArray(parameters('vmSize')))]",
+      "OsType": "[runbook.serializeArgument(createArray(parameters('osType')))]",
+      "AdminUsername": "[runbook.serializeArgument(createArray(parameters('adminUsername')))]",
+      "AdminCredentialAssetName": "[runbook.serializeArgument(createArray(if(equals(parameters('osType'), 'windows'), variables('credentialName'), '')))]",
+      "AdminSshPublicKey": "[runbook.serializeArgument(createArray(parameters('adminSshPublicKey')))]",
+      "CreatePublicIp": "[runbook.serializeArgument(createArray(parameters('createPublicIp')))]",
+      "AdminSourceAddressPrefix": "[runbook.serializeArgument(createArray(parameters('adminSourceAddressPrefix')))]"
+    }
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Automation/automationAccounts",
+      "apiVersion": "2024-10-23",
+      "name": "[parameters('automationAccountName')]",
+      "location": "[parameters('automationLocation')]",
+      "identity": { "type": "SystemAssigned" },
+      "properties": {
+        "sku": { "name": "Basic" },
+        "encryption": { "keySource": "Microsoft.Automation" },
+        "disableLocalAuth": true,
+        "publicNetworkAccess": true
+      }
+    },
+    {
+      "type": "Microsoft.Authorization/roleAssignments",
+      "apiVersion": "2022-04-01",
+      "name": "[guid(resourceGroup().id, resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), 'capacity-retry-contributor')]",
+      "properties": {
+        "roleDefinitionId": "[variables('contributorRoleId')]",
+        "principalId": "[reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2024-10-23', 'Full').identity.principalId]",
+        "principalType": "ServicePrincipal"
+      },
+      "dependsOn": ["[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"]
+    },
+    {
+      "type": "Microsoft.Automation/automationAccounts/runtimeEnvironments",
+      "apiVersion": "2024-10-23",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('runtimeName'))]",
+      "location": "[parameters('automationLocation')]",
+      "properties": {
+        "description": "PowerShell 7.4 with the supported default Az package, including Accounts and Resources.",
+        "runtime": { "language": "PowerShell", "version": "7.4" },
+        "defaultPackages": { "Az": "[parameters('azPackageVersion')]" }
+      },
+      "dependsOn": ["[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"]
+    },
+    {
+      "condition": "[equals(parameters('osType'), 'windows')]",
+      "type": "Microsoft.Automation/automationAccounts/credentials",
+      "apiVersion": "2024-10-23",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('credentialName'))]",
+      "properties": {
+        "description": "Guest Windows administrator credential; only the asset name is passed to the runbook.",
+        "userName": "[parameters('adminUsername')]",
+        "password": "[parameters('adminPassword')]"
+      },
+      "dependsOn": ["[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"]
+    },
+    {
+      "type": "Microsoft.Automation/automationAccounts/runbooks",
+      "apiVersion": "2024-10-23",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('runbookName'))]",
+      "location": "[parameters('automationLocation')]",
+      "properties": {
+        "description": "Regional VM capacity retry. Starting a job creates billable resources. Disable linked schedules after success or terminal failures.",
+        "runbookType": "PowerShell",
+        "runtimeEnvironment": "[variables('runtimeName')]",
+        "logVerbose": true,
+        "logProgress": false,
+        "publishContentLink": { "uri": "[if(empty(parameters('privateRunbookContentUri')), parameters('runbookContentUri'), parameters('privateRunbookContentUri'))]" }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Automation/automationAccounts/runtimeEnvironments', parameters('automationAccountName'), variables('runtimeName'))]"
+      ]
+    },
+    {
+      "condition": "[parameters('enableSchedule')]",
+      "type": "Microsoft.Automation/automationAccounts/schedules",
+      "apiVersion": "2024-10-23",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('scheduleName'))]",
+      "properties": {
+        "description": "Opt-in capacity attempts. Disable manually after success or terminal failure; do not overlap jobs.",
+        "frequency": "Hour",
+        "interval": "[parameters('scheduleIntervalHours')]",
+        "startTime": "[parameters('scheduleStartUtc')]",
+        "timeZone": "Etc/UTC"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Automation/automationAccounts/runbooks', parameters('automationAccountName'), variables('runbookName'))]",
+        "[extensionResourceId(resourceGroup().id, 'Microsoft.Authorization/roleAssignments', guid(resourceGroup().id, resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), 'capacity-retry-contributor'))]",
+        "[resourceId('Microsoft.Automation/automationAccounts/credentials', parameters('automationAccountName'), variables('credentialName'))]"
+      ]
+    },
+    {
+      "condition": "[parameters('enableSchedule')]",
+      "type": "Microsoft.Automation/automationAccounts/jobSchedules",
+      "apiVersion": "2024-10-23",
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), parameters('jobScheduleId'))]",
+      "properties": {
+        "schedule": { "name": "[variables('scheduleName')]" },
+        "runbook": { "name": "[variables('runbookName')]" },
+        "parameters": "[variables('runbookParameters')]"
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Automation/automationAccounts/schedules', parameters('automationAccountName'), variables('scheduleName'))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "automationAccountName": { "type": "string", "value": "[parameters('automationAccountName')]" },
+    "automationAccountId": { "type": "string", "value": "[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]" },
+    "targetResourceGroup": { "type": "string", "value": "[resourceGroup().name]" },
+    "subscriptionId": { "type": "string", "value": "[subscription().subscriptionId]" },
+    "runbookName": { "type": "string", "value": "[variables('runbookName')]" },
+    "windowsCredentialAssetName": { "type": "string", "value": "[if(equals(parameters('osType'), 'windows'), variables('credentialName'), '')]" },
+    "scheduleName": { "type": "string", "value": "[if(parameters('enableSchedule'), variables('scheduleName'), '')]" },
+    "runbookParametersForManualStart": {
+      "type": "object",
+      "value": {
+        "ResourceGroup": "[resourceGroup().name]",
+        "SubscriptionId": "[subscription().subscriptionId]",
+        "Location": "[parameters('vmLocation')]",
+        "VmName": "[parameters('vmName')]",
+        "VmSize": "[parameters('vmSize')]",
+        "OsType": "[parameters('osType')]",
+        "AdminUsername": "[parameters('adminUsername')]",
+        "AdminCredentialAssetName": "[if(equals(parameters('osType'), 'windows'), variables('credentialName'), '')]",
+        "AdminSshPublicKey": "[parameters('adminSshPublicKey')]",
+        "CreatePublicIp": "[parameters('createPublicIp')]",
+        "AdminSourceAddressPrefix": "[parameters('adminSourceAddressPrefix')]"
+      }
+    }
+  }
+}

@@ -1,34 +1,56 @@
 <#
 .SYNOPSIS
-    All-in-one capacity-retry VM deployment script for Azure Automation.
-
+    Deploys one regional Azure VM, leaving capacity retries to an external schedule.
 .DESCRIPTION
-  Self-contained runbook script: embeds the ARM template, attempts a regional
-  deployment, classifies retryable vs terminal failures, and optionally sends
-  Teams notifications.
+    Use an Azure Automation PowerShell 7.4 runtime with Az.Accounts and Az.Resources.
+    Each job attempts one deployment, with bounded retries for throttling only.
+    Logs use Verbose and Warning streams; enable verbose logging on the runbook.
+    Successful jobs emit one structured result. Terminal errors fail the job.
 
-    Default OS is Windows Server 2022 Azure Edition. Linux is optional via -OsType linux.
+    Networking defaults to private access. Public access requires an explicit,
+    restricted AdminSourceAddressPrefix. For an existing public-IP deployment,
+    explicitly set CreatePublicIp=true to avoid detaching its public IP on retry.
+    An omitted admin source removes the previous explicit RDP/SSH NSG rule.
+    Existing schedules are NOT disabled automatically: disable them after success.
+    Do not overlap jobs targeting the same VM or network.
+
+    AdminPassword and TeamsWebhookUrl remain string parameters for compatibility.
+    Do not save secrets in source control or expose job/schedule inputs. Prefer
+    AdminCredentialAssetName for Windows credentials in Azure Automation; the
+    asset supplies both username and password. Teams endpoints must accept
+    MessageCard JSON; workflow-specific webhook payloads may need adaptation.
 #>
-
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)] [string]$ResourceGroup,
+    [Parameter(Mandatory = $true)]
+    [ValidateNotNullOrEmpty()]
+    [string]$ResourceGroup,
     [string]$SubscriptionId = '',
+    [ValidateNotNullOrEmpty()]
     [string]$Location = 'uaenorth',
+    [ValidateLength(1, 64)]
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]*$')]
     [string]$VmName = 'gpu-nv36-a10',
+    [ValidateNotNullOrEmpty()]
     [string]$VmSize = 'Standard_NV36ads_A10_v5',
-    [ValidateSet('windows', 'linux')] [string]$OsType = 'windows',
+    [ValidateSet('windows', 'linux')]
+    [string]$OsType = 'windows',
     [string]$AdminUsername = 'azureuser',
     [string]$AdminPassword = '',
+    [string]$AdminCredentialAssetName = '',
     [string]$AdminSshPublicKey = '',
     [string]$VnetName = '',
     [string]$VnetAddressPrefix = '10.10.0.0/16',
     [string]$SubnetPrefix = '10.10.1.0/24',
-    [bool]$CreatePublicIp = $true,
+    [bool]$CreatePublicIp = $false,
+    [string]$AdminSourceAddressPrefix = '',
+    [ValidateSet('Standard_LRS', 'StandardSSD_LRS', 'Premium_LRS')]
     [string]$OsDiskType = 'Premium_LRS',
     [hashtable]$Tags = @{ workload = 'gpu-capacity-retry'; managedBy = 'deploy-with-retry' },
     [string]$TeamsWebhookUrl = '',
+    [ValidateRange(1, 3600)]
     [int]$MaxBackoffSeconds = 120,
+    [ValidateRange(0, 10)]
     [int]$MaxThrottleRetries = 2,
     [bool]$UseManagedIdentity = $true,
     [bool]$TreatNoCapacityAsSuccess = $true
@@ -36,33 +58,217 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$AllocationErrors = 'AllocationFailed|OverconstrainedAllocationRequest|SkuNotAvailable|NotAvailableForSubscription'
-$TerminalErrors   = 'QuotaExceeded|OperationNotAllowed.*[Qq]uota|AuthorizationFailed|InvalidTemplate|InvalidParameter|ImageNotFound|SubscriptionNotRegistered'
-$ThrottleErrors   = '429|TooManyRequests|excessive volume of traffic'
+function Protect-LogText {
+    param([AllowEmptyString()][string]$Text)
+
+    foreach ($secret in @($AdminPassword, $TeamsWebhookUrl, $resolvedPassword)) {
+        if (-not [string]::IsNullOrEmpty($secret)) {
+            $Text = $Text.Replace($secret, '[REDACTED]')
+        }
+    }
+    return $Text
+}
 
 function Write-Log {
-    param([string]$Message)
-    Write-Output ("[{0}] {1}" -f (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'), $Message)
+    param(
+        [string]$Message,
+        [switch]$Warning
+    )
+
+    $line = '[{0}] {1}' -f [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'),
+        (Protect-LogText $Message)
+    if ($Warning) {
+        Write-Warning $line -WarningAction Continue
+    } else {
+        Write-Verbose $line -Verbose
+    }
+}
+
+function Get-ObjectProperty {
+    param($Object, [string]$Name)
+
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        return $Object[$Name]
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return $property.Value }
+    return $null
+}
+
+function Add-ErrorEvidence {
+    param(
+        $Node,
+        [System.Collections.Generic.HashSet[string]]$Codes,
+        [System.Collections.Generic.List[string]]$Messages,
+        [int]$Depth = 0
+    )
+
+    if ($null -eq $Node) { return }
+    if ($Depth -gt 20) {
+        [void]$Codes.Add('DiagnosticDepthExceeded')
+        $Messages.Add('Nested Azure error exceeded the diagnostic depth limit.')
+        return
+    }
+
+    if ($Node -is [string]) {
+        if ([string]::IsNullOrWhiteSpace($Node)) { return }
+        $text = $Node.Trim()
+        if ($text.StartsWith('{') -or $text.StartsWith('[')) {
+            try {
+                $parsed = ConvertFrom-Json -InputObject $text -ErrorAction Stop
+                Add-ErrorEvidence -Node $parsed -Codes $Codes -Messages $Messages -Depth ($Depth + 1)
+                return
+            } catch {
+                Write-Log 'An error payload was not valid JSON; retaining its text.'
+            }
+        }
+        $Messages.Add($text)
+        # Az sometimes returns "Code=...; Message=..." instead of JSON.
+        foreach ($match in [regex]::Matches($text, '(?i)\b(?:ErrorCode|Code)\s*[:=]\s*([A-Za-z][A-Za-z0-9_.]*)')) {
+            [void]$Codes.Add($match.Groups[1].Value)
+        }
+        return
+    }
+
+    if ($Node -is [System.Collections.IEnumerable] -and
+        $Node -isnot [System.Collections.IDictionary]) {
+        foreach ($item in $Node) {
+            Add-ErrorEvidence -Node $item -Codes $Codes -Messages $Messages -Depth ($Depth + 1)
+        }
+        return
+    }
+
+    $code = [string](Get-ObjectProperty $Node 'code')
+    if (-not [string]::IsNullOrWhiteSpace($code)) {
+        [void]$Codes.Add($code)
+    }
+    $message = Get-ObjectProperty $Node 'message'
+    if ($null -ne $message) {
+        Add-ErrorEvidence -Node ([string]$message) -Codes $Codes -Messages $Messages -Depth ($Depth + 1)
+    }
+    foreach ($name in @('error', 'details', 'innererror', 'innererrors')) {
+        $child = Get-ObjectProperty $Node $name
+        if ($null -ne $child) {
+            Add-ErrorEvidence -Node $child -Codes $Codes -Messages $Messages -Depth ($Depth + 1)
+        }
+    }
+}
+
+function Get-DeploymentFailure {
+    param(
+        [System.Management.Automation.ErrorRecord]$Failure,
+        [string]$DeploymentName,
+        $Context
+    )
+
+    $codes = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $messages = [System.Collections.Generic.List[string]]::new()
+    $httpStatuses = [System.Collections.Generic.List[int]]::new()
+    $capacityCodes = @('AllocationFailed', 'OverconstrainedAllocationRequest', 'SkuNotAvailable')
+    $throttleCodes = @('TooManyRequests', 'Throttled', 'Throttling')
+    $wrapperCodes = @('InvalidTemplateDeployment', 'DeploymentFailed', 'ResourceDeploymentFailure', 'ResourceOperationFailure')
+
+    Add-ErrorEvidence -Node $Failure.ErrorDetails.Message -Codes $codes -Messages $messages
+    $exception = $Failure.Exception
+    for ($i = 0; $null -ne $exception -and $i -lt 10; $i++) {
+        Add-ErrorEvidence -Node $exception.Message -Codes $codes -Messages $messages
+        Add-ErrorEvidence -Node (Get-ObjectProperty $exception 'Body') -Codes $codes -Messages $messages
+        $response = Get-ObjectProperty $exception 'Response'
+        $status = Get-ObjectProperty $response 'StatusCode'
+        if ($null -ne $status) { $httpStatuses.Add([int]$status) }
+        $content = Get-ObjectProperty $response 'Content'
+        if ($content -is [string]) {
+            Add-ErrorEvidence -Node $content -Codes $codes -Messages $messages
+        } elseif ($null -ne $content -and $null -ne $content.PSObject.Methods['ReadAsStringAsync']) {
+            try {
+                $body = $content.ReadAsStringAsync().GetAwaiter().GetResult()
+                Add-ErrorEvidence -Node $body -Codes $codes -Messages $messages
+            } catch {
+                Write-Log "Could not read the error response body: $($_.Exception.Message)" -Warning
+            }
+        }
+        $exception = $exception.InnerException
+    }
+
+    $initialCauses = @($codes | Where-Object { $_ -notin $wrapperCodes })
+    $onlyThrottle = @($initialCauses | Where-Object { $_ -notin $throttleCodes }).Count -eq 0 -and
+        ($initialCauses.Count -gt 0 -or $httpStatuses.Contains(429))
+
+    # Avoid extra ARM requests when the original error is already pure throttling.
+    if (-not $onlyThrottle) {
+        # Preflight failures may have no deployment record or resource operations.
+        try {
+            $group = [Uri]::EscapeDataString($ResourceGroup)
+            $subscription = [Uri]::EscapeDataString($Context.Subscription.Id)
+            $path = "/subscriptions/$subscription/resourceGroups/$group/providers/Microsoft.Resources/deployments/${DeploymentName}?api-version=2022-09-01"
+            $response = Invoke-AzRestMethod -Path $path -Method GET -DefaultProfile $Context -ErrorAction Stop
+            if ([int]$response.StatusCode -ne 200) {
+                throw "Deployment diagnostic lookup returned HTTP $($response.StatusCode)."
+            }
+            $deployment = ConvertFrom-Json -InputObject $response.Content -ErrorAction Stop
+            Add-ErrorEvidence -Node $deployment.properties.error -Codes $codes -Messages $messages
+        } catch {
+            Write-Log "Deployment error lookup unavailable: $($_.Exception.Message)" -Warning
+        }
+
+        try {
+            $operations = @(Get-AzResourceGroupDeploymentOperation `
+                -ResourceGroupName $ResourceGroup -DeploymentName $DeploymentName `
+                -DefaultProfile $Context -ErrorAction Stop)
+            foreach ($operation in $operations) {
+                if ($operation.Properties.ProvisioningState -eq 'Failed') {
+                    Add-ErrorEvidence -Node $operation.Properties.StatusMessage -Codes $codes -Messages $messages
+                }
+            }
+        } catch {
+            Write-Log "Deployment operation lookup unavailable: $($_.Exception.Message)" -Warning
+        }
+    }
+
+    $causes = @($codes | Where-Object { $_ -notin $wrapperCodes })
+    $unclassified = @($causes | Where-Object { $_ -notin $capacityCodes -and $_ -notin $throttleCodes })
+
+    # A terminal or unknown cause must never be hidden by another retryable cause.
+    $status = 'Terminal'
+    if ($unclassified.Count -eq 0) {
+        if ($causes.Count -gt 0 -and @($causes | Where-Object { $_ -notin $throttleCodes }).Count -eq 0) {
+            $status = 'Throttled'
+        } elseif (@($causes | Where-Object { $_ -in $capacityCodes }).Count -gt 0) {
+            $status = 'NoCapacity'
+        } elseif ($causes.Count -eq 0 -and $httpStatuses.Contains(429)) {
+            $status = 'Throttled'
+        }
+    }
+
+    $detail = (@($messages | Select-Object -Unique) -join ' | ')
+    if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'Azure returned no error message.' }
+    $codeText = (@($codes | Sort-Object) -join ', ')
+    if ([string]::IsNullOrEmpty($codeText)) { $codeText = 'unavailable' }
+    return [pscustomobject]@{
+        Status = $status
+        DeploymentName = $DeploymentName
+        Detail = Protect-LogText "Codes: $codeText. $detail"
+    }
 }
 
 function Send-TeamsNotification {
     param([string]$Title, [string]$Text, [string]$Color)
-    if ([string]::IsNullOrWhiteSpace($TeamsWebhookUrl)) {
-        Write-Log 'No Teams webhook configured; skipping notification.'
-        return
-    }
+
+    if ([string]::IsNullOrWhiteSpace($TeamsWebhookUrl)) { return }
     $payload = @{
-        '@type'    = 'MessageCard'
+        '@type' = 'MessageCard'
         '@context' = 'http://schema.org/extensions'
         themeColor = $Color
-        summary    = $Title
-        sections   = @(@{ activityTitle = $Title; text = $Text })
+        summary = $Title
+        sections = @(@{ activityTitle = $Title; text = (Protect-LogText $Text) })
     } | ConvertTo-Json -Depth 6
     try {
-        Invoke-RestMethod -Uri $TeamsWebhookUrl -Method Post -ContentType 'application/json' -Body $payload | Out-Null
+        Invoke-RestMethod -Uri $TeamsWebhookUrl -Method Post `
+            -ContentType 'application/json' -Body $payload -TimeoutSec 30 -ErrorAction Stop | Out-Null
         Write-Log "Teams notification sent: $Title"
     } catch {
-        Write-Log "WARN: Teams notification failed: $($_.Exception.Message)"
+        Write-Log "Teams notification failed; deployment outcome is unchanged: $($_.Exception.Message)" -Warning
     }
 }
 
@@ -71,30 +277,21 @@ function Get-DeploymentTemplateJson {
 {
   "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
   "contentVersion": "1.0.0.0",
-  "metadata": {
-    "_generator": {
-      "name": "bicep",
-      "version": "0.39.26.7824",
-      "templateHash": "16963713278711955587"
-    }
-  },
   "parameters": {
-    "vmName": { "type": "string", "defaultValue": "gpu-nv36-a10" },
-    "location": { "type": "string", "defaultValue": "uaenorth" },
-    "vmSize": { "type": "string", "defaultValue": "Standard_NV36ads_A10_v5" },
-    "osType": { "type": "string", "defaultValue": "windows", "allowedValues": ["windows", "linux"] },
-    "adminUsername": { "type": "string", "defaultValue": "azureuser" },
+    "vmName": { "type": "string" },
+    "location": { "type": "string" },
+    "vmSize": { "type": "string" },
+    "osType": { "type": "string", "allowedValues": ["windows", "linux"] },
+    "adminUsername": { "type": "string" },
     "adminPassword": { "type": "securestring", "defaultValue": "" },
     "adminSshPublicKey": { "type": "securestring", "defaultValue": "" },
-    "vnetName": { "type": "string", "defaultValue": "[format('{0}-vnet', parameters('vmName'))]" },
-    "vnetAddressPrefix": { "type": "string", "defaultValue": "10.10.0.0/16" },
-    "subnetPrefix": { "type": "string", "defaultValue": "10.10.1.0/24" },
-    "createPublicIp": { "type": "bool", "defaultValue": true },
-    "osDiskType": { "type": "string", "defaultValue": "Premium_LRS" },
-    "tags": {
-      "type": "object",
-      "defaultValue": { "workload": "gpu-capacity-retry", "managedBy": "deploy-with-retry" }
-    }
+    "vnetName": { "type": "string" },
+    "vnetAddressPrefix": { "type": "string" },
+    "subnetPrefix": { "type": "string" },
+    "createPublicIp": { "type": "bool", "defaultValue": false },
+    "adminSourceAddressPrefix": { "type": "string", "defaultValue": "" },
+    "osDiskType": { "type": "string" },
+    "tags": { "type": "object" }
   },
   "variables": {
     "adminPort": "[if(equals(parameters('osType'), 'windows'), '3389', '22')]",
@@ -103,7 +300,20 @@ function Get-DeploymentTemplateJson {
     "subnetName": "default",
     "nicName": "[format('{0}-nic', parameters('vmName'))]",
     "nsgName": "[format('{0}-nsg', parameters('vmName'))]",
-    "pipName": "[format('{0}-pip', parameters('vmName'))]"
+    "pipName": "[format('{0}-pip', parameters('vmName'))]",
+    "adminRule": {
+      "name": "[variables('adminRuleName')]",
+      "properties": {
+        "priority": 1000,
+        "direction": "Inbound",
+        "access": "Allow",
+        "protocol": "Tcp",
+        "sourceAddressPrefix": "[parameters('adminSourceAddressPrefix')]",
+        "sourcePortRange": "*",
+        "destinationAddressPrefix": "*",
+        "destinationPortRange": "[variables('adminPort')]"
+      }
+    }
   },
   "resources": [
     {
@@ -113,21 +323,7 @@ function Get-DeploymentTemplateJson {
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
       "properties": {
-        "securityRules": [
-          {
-            "name": "[variables('adminRuleName')]",
-            "properties": {
-              "priority": 1000,
-              "direction": "Inbound",
-              "access": "Allow",
-              "protocol": "Tcp",
-              "sourceAddressPrefix": "*",
-              "sourcePortRange": "*",
-              "destinationAddressPrefix": "*",
-              "destinationPortRange": "[variables('adminPort')]"
-            }
-          }
-        ]
+        "securityRules": "[if(empty(parameters('adminSourceAddressPrefix')), json('[]'), createArray(variables('adminRule')))]"
       }
     },
     {
@@ -138,17 +334,15 @@ function Get-DeploymentTemplateJson {
       "tags": "[parameters('tags')]",
       "properties": {
         "addressSpace": { "addressPrefixes": ["[parameters('vnetAddressPrefix')]"] },
-        "subnets": [
-          {
-            "name": "[variables('subnetName')]",
-            "properties": {
-              "addressPrefix": "[parameters('subnetPrefix')]",
-              "networkSecurityGroup": {
-                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
-              }
+        "subnets": [{
+          "name": "[variables('subnetName')]",
+          "properties": {
+            "addressPrefix": "[parameters('subnetPrefix')]",
+            "networkSecurityGroup": {
+              "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"
             }
           }
-        ]
+        }]
       },
       "dependsOn": ["[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]"]
     },
@@ -169,16 +363,16 @@ function Get-DeploymentTemplateJson {
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
       "properties": {
-        "ipConfigurations": [
-          {
-            "name": "ipconfig1",
-            "properties": {
-              "subnet": { "id": "[format('{0}/subnets/{1}', resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName')), variables('subnetName'))]" },
-              "privateIPAllocationMethod": "Dynamic",
-              "publicIPAddress": "[if(parameters('createPublicIp'), createObject('id', resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))), null())]"
-            }
+        "ipConfigurations": [{
+          "name": "ipconfig1",
+          "properties": {
+            "subnet": {
+              "id": "[format('{0}/subnets/{1}', resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName')), variables('subnetName'))]"
+            },
+            "privateIPAllocationMethod": "Dynamic",
+            "publicIPAddress": "[if(parameters('createPublicIp'), createObject('id', resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))), null())]"
           }
-        ]
+        }]
       },
       "dependsOn": [
         "[resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))]",
@@ -202,9 +396,7 @@ function Get-DeploymentTemplateJson {
         },
         "osProfile": "[if(equals(parameters('osType'), 'windows'), createObject('computerName', parameters('vmName'), 'adminUsername', parameters('adminUsername'), 'adminPassword', parameters('adminPassword'), 'windowsConfiguration', createObject('provisionVMAgent', true(), 'enableAutomaticUpdates', true())), createObject('computerName', parameters('vmName'), 'adminUsername', parameters('adminUsername'), 'linuxConfiguration', createObject('disablePasswordAuthentication', true(), 'ssh', createObject('publicKeys', createArray(createObject('path', format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername')), 'keyData', parameters('adminSshPublicKey')))))))]",
         "networkProfile": {
-          "networkInterfaces": [
-            { "id": "[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]" }
-          ]
+          "networkInterfaces": [{ "id": "[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]" }]
         }
       },
       "dependsOn": ["[resourceId('Microsoft.Network/networkInterfaces', variables('nicName'))]"]
@@ -215,161 +407,209 @@ function Get-DeploymentTemplateJson {
 }
 
 function New-TemplateParameterObject {
-    $effectiveVnetName = if ([string]::IsNullOrWhiteSpace($VnetName)) { "$VmName-vnet" } else { $VnetName }
-    @{
+    param([System.Management.Automation.PSCredential]$Credential)
+
+    $parameters = @{
         vmName = $VmName
         location = $Location
         vmSize = $VmSize
-        osType = $OsType
+        osType = $OsType.ToLowerInvariant()
         adminUsername = $AdminUsername
-        adminPassword = $AdminPassword
         adminSshPublicKey = $AdminSshPublicKey
-        vnetName = $effectiveVnetName
+        vnetName = $(if ([string]::IsNullOrWhiteSpace($VnetName)) { "$VmName-vnet" } else { $VnetName })
         vnetAddressPrefix = $VnetAddressPrefix
         subnetPrefix = $SubnetPrefix
         createPublicIp = $CreatePublicIp
+        adminSourceAddressPrefix = $AdminSourceAddressPrefix
         osDiskType = $OsDiskType
         tags = $Tags
     }
+    if ($null -ne $Credential) {
+        $parameters.adminUsername = $Credential.UserName
+        $parameters.adminPassword = $Credential.Password
+    }
+    return $parameters
 }
-
-if ($OsType -eq 'windows' -and [string]::IsNullOrWhiteSpace($AdminPassword)) {
-    throw 'AdminPassword is required when OsType is windows.'
-}
-
-if ($OsType -eq 'linux' -and [string]::IsNullOrWhiteSpace($AdminSshPublicKey)) {
-    throw 'AdminSshPublicKey is required when OsType is linux.'
-}
-
-if ($UseManagedIdentity) {
-    Write-Log 'Authenticating with managed identity.'
-    Connect-AzAccount -Identity | Out-Null
-}
-
-if (-not [string]::IsNullOrWhiteSpace($SubscriptionId)) {
-    Set-AzContext -SubscriptionId $SubscriptionId | Out-Null
-}
-
-$script:LastFailureDetail = ''
 
 function Invoke-RegionalAttempt {
-  param([string]$TemplateFile)
-  $depName = "capacity-retry-$VmName-regional-$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
-  Write-Log "Attempting regional deploy: vm=$VmName size=$VmSize os=$OsType location=$Location rg=$ResourceGroup"
+    param([string]$TemplateFile, [hashtable]$TemplateParameters, $Context)
+
+    $namePart = $VmName.Substring(0, [Math]::Min(32, $VmName.Length))
+    $deploymentName = "capacity-retry-$namePart-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+    Write-Log "Deploying: name=$deploymentName vm=$VmName size=$VmSize os=$OsType region=$Location rg=$ResourceGroup"
     try {
-        New-AzResourceGroupDeployment `
-            -ResourceGroupName $ResourceGroup `
-            -Name $depName `
-            -TemplateFile $TemplateFile `
-            -TemplateParameterObject (New-TemplateParameterObject) `
-            -Mode Incremental `
-            -ErrorAction Stop | Out-Null
-          Write-Log "SUCCESS in region=$Location."
-        return 0
+        $deployment = New-AzResourceGroupDeployment `
+            -ResourceGroupName $ResourceGroup -Name $deploymentName `
+            -TemplateFile $TemplateFile -TemplateParameterObject $TemplateParameters `
+            -Mode Incremental -DefaultProfile $Context -ErrorAction Stop
+        if ($deployment.ProvisioningState -ne 'Succeeded') {
+            throw "Deployment returned unexpected provisioning state '$($deployment.ProvisioningState)'."
+        }
+        Write-Log "Deployment $deploymentName succeeded."
+        return [pscustomobject]@{
+            Status = 'Succeeded'
+            DeploymentName = $deploymentName
+            Detail = "VM $VmName deployed successfully in $Location."
+        }
     } catch {
-        $errorMessages = @()
-        if (-not [string]::IsNullOrWhiteSpace($_.ErrorDetails.Message)) {
-            $errorMessages += $_.ErrorDetails.Message
-        }
-        if (-not [string]::IsNullOrWhiteSpace($_.Exception.Message)) {
-            $errorMessages += $_.Exception.Message
-        }
-
-        try {
-            $failedOperation = Get-AzResourceGroupDeploymentOperation `
-                -ResourceGroupName $ResourceGroup `
-                -DeploymentName $depName `
-                -ErrorAction Stop |
-                Where-Object { $_.Properties.ProvisioningState -eq 'Failed' } |
-                Select-Object -First 1
-
-            if ($null -ne $failedOperation -and $null -ne $failedOperation.Properties.StatusMessage) {
-                $statusMessage = $failedOperation.Properties.StatusMessage | ConvertTo-Json -Depth 20 -Compress
-                if (-not [string]::IsNullOrWhiteSpace($statusMessage)) {
-                    $errorMessages += "DeploymentOperationStatusMessage=$statusMessage"
-                }
-            }
-        } catch {
-            # Keep original deployment error if operation lookup is unavailable.
-        }
-
-        $msg = ($errorMessages | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique) -join ' | '
-        if ([string]::IsNullOrWhiteSpace($msg)) {
-            $msg = 'Unknown deployment failure. No error details were returned.'
-        }
-
-        if ($msg -match $ThrottleErrors)   { Write-Log "THROTTLED in region=$Location. Details: $msg"; return 100 }
-        if ($msg -match $TerminalErrors)   { $script:LastFailureDetail = "region=$Location | $msg"; Write-Log "TERMINAL error in region=${Location}: $msg"; return 1 }
-        if ($msg -match $AllocationErrors) { Write-Log "No capacity in region=$Location (retryable)."; return 75 }
-        $script:LastFailureDetail = "region=$Location | $msg"
-        Write-Log "UNKNOWN error in region=$Location (treating as terminal): $msg"
-        return 1
+        $failure = Get-DeploymentFailure -Failure $_ -DeploymentName $deploymentName -Context $Context
+        Write-Log "$($failure.Status): deployment=$deploymentName. $($failure.Detail)" -Warning
+        return $failure
     }
 }
 
 function Invoke-Cycle {
-    param([string]$TemplateFile)
+    param([string]$TemplateFile, [hashtable]$TemplateParameters, $Context)
 
-  $backoff = 30
-  $throttleRetries = 0
-  while ($true) {
-    $r = Invoke-RegionalAttempt -TemplateFile $TemplateFile
-    switch ($r) {
-      0   { return 0 }
-      100 {
-        $throttleRetries++
-        if ($throttleRetries -gt $MaxThrottleRetries) {
-          $script:LastFailureDetail = "region=$Location | Throttling exceeded retry limit ($MaxThrottleRetries)."
-          Write-Log "THROTTLED in region=$Location and exceeded retry limit ($MaxThrottleRetries)."
-          return 1
-                }
-        Write-Log "Backing off ${backoff}s due to throttling."
-        Start-Sleep -Seconds $backoff
-        $backoff = [Math]::Min($backoff * 2, $MaxBackoffSeconds)
-        continue
+    $backoff = [Math]::Min(30, $MaxBackoffSeconds)
+    for ($retry = 0; $retry -le $MaxThrottleRetries; $retry++) {
+        $result = Invoke-RegionalAttempt -TemplateFile $TemplateFile `
+            -TemplateParameters $TemplateParameters -Context $Context
+        if ($result.Status -notin @('Succeeded', 'NoCapacity', 'Throttled', 'Terminal')) {
+            throw 'Deployment attempt returned an invalid result.'
+        }
+        if ($result.Status -ne 'Throttled') { return $result }
+        if ($retry -eq $MaxThrottleRetries) {
+            return [pscustomobject]@{
+                Status = 'Terminal'
+                DeploymentName = $result.DeploymentName
+                Detail = "Throttling retry limit ($MaxThrottleRetries) reached. $($result.Detail)"
             }
-      1   { return 1 }
-      75  { return 75 }
+        }
+
+        $jitter = Get-Random -Minimum 0 -Maximum ([Math]::Max(2, [int]($backoff / 4) + 1))
+        $delay = [Math]::Min($MaxBackoffSeconds, $backoff + $jitter)
+        Write-Log "Throttled. Retry $($retry + 1)/$MaxThrottleRetries in ${delay}s."
+        Start-Sleep -Seconds $delay
+        $backoff = [Math]::Min($MaxBackoffSeconds, $backoff * 2)
+    }
+}
+
+function Assert-RunbookParameters {
+    if ($OsType -eq 'windows' -and $VmName.Length -gt 15) {
+        throw 'Windows VM computer names must not exceed 15 characters.'
+    }
+    if ($VmName.EndsWith('-') -or $VmName -match '^\d+$') {
+        throw 'VmName must not end in a hyphen or consist only of digits.'
+    }
+    if ($OsType -eq 'linux' -and -not [string]::IsNullOrWhiteSpace($AdminCredentialAssetName)) {
+        throw 'AdminCredentialAssetName is only used for Windows. Supply AdminSshPublicKey for Linux.'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AdminCredentialAssetName) -and
+        -not [string]::IsNullOrEmpty($AdminPassword)) {
+        throw 'Supply either AdminPassword or AdminCredentialAssetName, not both.'
+    }
+    if ($OsType -eq 'windows' -and [string]::IsNullOrWhiteSpace($AdminPassword) -and
+        [string]::IsNullOrWhiteSpace($AdminCredentialAssetName)) {
+        throw 'Windows requires AdminPassword or AdminCredentialAssetName.'
+    }
+    if ($OsType -eq 'linux' -and [string]::IsNullOrWhiteSpace($AdminSshPublicKey)) {
+        throw 'Linux requires AdminSshPublicKey.'
+    }
+    if ($CreatePublicIp -and [string]::IsNullOrWhiteSpace($AdminSourceAddressPrefix)) {
+        throw 'Public access requires AdminSourceAddressPrefix (an explicit trusted IP or CIDR).'
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AdminSourceAddressPrefix)) {
+        $parts = $AdminSourceAddressPrefix.Split('/')
+        $address = $null
+        if ($parts.Length -gt 2 -or -not [Net.IPAddress]::TryParse($parts[0], [ref]$address)) {
+            throw 'AdminSourceAddressPrefix must be a single trusted IP address or CIDR, not a wildcard or service tag.'
+        }
+        $maxPrefix = if ($address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { 32 } else { 128 }
+        if ($parts.Length -eq 2) {
+            $prefix = 0
+            if (-not [int]::TryParse($parts[1], [ref]$prefix) -or $prefix -lt 1 -or $prefix -gt $maxPrefix) {
+                throw "AdminSourceAddressPrefix must have a prefix length between 1 and $maxPrefix; /0 is prohibited."
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TeamsWebhookUrl)) {
+        $uri = $null
+        if (-not [Uri]::TryCreate($TeamsWebhookUrl, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https') {
+            throw 'TeamsWebhookUrl must be an absolute HTTPS URL.'
         }
     }
 }
 
-$templatePath = Join-Path $env:TEMP "capacity-retry-template-$([Guid]::NewGuid().ToString('N')).json"
-Set-Content -Path $templatePath -Value (Get-DeploymentTemplateJson) -Encoding UTF8
-
-Write-Log "Starting regional capacity-retry deploy. Single-cycle mode. Location='$Location'"
-
-try {
-    $result = Invoke-Cycle -TemplateFile $templatePath
-    if ($result -eq 0) {
-        $text = "VM **$VmName** ($VmSize, $OsType) deployed successfully in $Location at $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')) UTC. Resource group: $ResourceGroup."
-        Write-Log $text
-        Send-TeamsNotification -Title 'VM deployment SUCCEEDED' -Text $text -Color '2EB886'
-      return
-    }
-
-    if ($result -eq 1) {
-        $text = "Capacity-retry for **$VmName** stopped on a terminal error (quota, auth, template, or unknown). Manual review needed."
-        Write-Log $text
-      $failureMessage = $text
-        if (-not [string]::IsNullOrWhiteSpace($script:LastFailureDetail)) {
-            Write-Log "Failure detail: $($script:LastFailureDetail)"
-        $failureMessage = "$text Failure detail: $($script:LastFailureDetail)"
+function Invoke-CapacityRetryRunbook {
+    $templatePath = $null
+    $resolvedPassword = ''
+    try {
+        Assert-RunbookParameters
+        $credential = $null
+        if ($OsType -eq 'windows') {
+            if (-not [string]::IsNullOrWhiteSpace($AdminCredentialAssetName)) {
+                $credential = Get-AutomationPSCredential -Name $AdminCredentialAssetName -ErrorAction Stop
+                if ($null -eq $credential -or $credential.Password.Length -eq 0) {
+                    throw "Automation credential asset '$AdminCredentialAssetName' is missing or empty."
+                }
+                $resolvedPassword = $credential.GetNetworkCredential().Password
+            } else {
+                $credential = [System.Management.Automation.PSCredential]::new(
+                    $AdminUsername, (ConvertTo-SecureString $AdminPassword -AsPlainText -Force))
+            }
         }
-        Send-TeamsNotification -Title 'VM deployment STOPPED (needs attention)' -Text $text -Color 'D7263D'
-      throw $failureMessage
-    }
 
-    if ($TreatNoCapacityAsSuccess) {
-      Write-Log 'No capacity this cycle. Completing successfully so scheduled runbooks stay healthy.'
-      return
-    }
+        Disable-AzContextAutosave -Scope Process -ErrorAction Stop | Out-Null
+        if ($UseManagedIdentity) {
+            Write-Log 'Authenticating with the Automation account managed identity.'
+            $context = (Connect-AzAccount -Identity -ErrorAction Stop).Context
+        } else {
+            $context = Get-AzContext -ErrorAction Stop
+        }
+        if ($null -eq $context) { throw 'No Azure context is available.' }
+        if (-not [string]::IsNullOrWhiteSpace($SubscriptionId)) {
+            $context = Set-AzContext -SubscriptionId $SubscriptionId -DefaultProfile $context -ErrorAction Stop
+        }
+        if ([string]::IsNullOrWhiteSpace($context.Subscription.Id)) {
+            throw 'No Azure subscription is selected. Supply SubscriptionId.'
+        }
 
-    $failureMessage = "No capacity for VM $VmName ($VmSize) in region $Location this cycle."
-    Write-Log $failureMessage
-    throw $failureMessage
-} finally {
-    if (Test-Path -Path $templatePath) {
-        Remove-Item -Path $templatePath -Force
+        $templatePath = Join-Path ([IO.Path]::GetTempPath()) "capacity-retry-$([Guid]::NewGuid().ToString('N')).json"
+        Set-Content -LiteralPath $templatePath -Value (Get-DeploymentTemplateJson) -Encoding UTF8 -ErrorAction Stop
+        $parameters = New-TemplateParameterObject -Credential $credential
+        $result = Invoke-Cycle -TemplateFile $templatePath -TemplateParameters $parameters -Context $context
+
+        switch ($result.Status) {
+            'Succeeded' {
+                Send-TeamsNotification -Title 'VM deployment SUCCEEDED' -Text $result.Detail -Color '2EB886'
+            }
+            'NoCapacity' {
+                if (-not $TreatNoCapacityAsSuccess) {
+                    throw "No capacity for $VmName in $Location. $($result.Detail)"
+                }
+                Write-Log 'No capacity this cycle. A later scheduled job must retry.'
+            }
+            'Terminal' {
+                throw "Deployment stopped; manual review required. $($result.Detail)"
+            }
+            default { throw "Unexpected cycle outcome '$($result.Status)'." }
+        }
+
+        return [pscustomobject]@{
+            Status = $result.Status
+            VM = $VmName
+            Region = $Location
+            ResourceGroup = $ResourceGroup
+            SubscriptionId = $context.Subscription.Id
+            DeploymentName = $result.DeploymentName
+            Detail = $result.Detail
+        }
+    } catch {
+        $message = Protect-LogText $_.Exception.Message
+        Write-Log $message -Warning
+        Send-TeamsNotification -Title 'VM deployment STOPPED' -Text $message -Color 'D7263D'
+        throw $message
+    } finally {
+        $resolvedPassword = ''
+        if ($null -ne $templatePath -and (Test-Path -LiteralPath $templatePath)) {
+            try {
+                Remove-Item -LiteralPath $templatePath -Force -ErrorAction Stop
+            } catch {
+                Write-Log "Could not remove temporary template '$templatePath': $($_.Exception.Message)" -Warning
+            }
+        }
     }
 }
+
+Invoke-CapacityRetryRunbook

@@ -1,7 +1,16 @@
 # Regional GPU VM Capacity-Retry Runbook
 
-This repository contains one self-contained Azure Automation PowerShell runbook:
-[`deploy-with-retry.ps1`](deploy-with-retry.ps1).
+Deploy a regional GPU VM when Azure capacity becomes available using the
+self-contained [`deploy-with-retry.ps1`](deploy-with-retry.ps1) Azure Automation
+runbook. [`azuredeploy.json`](azuredeploy.json) provisions and wires the Automation
+prerequisites without starting a VM deployment.
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2FLaith-RF%2Fazure-gpu-vm-capacity-retry%2Fmain%2Fazuredeploy.json)
+
+**The button uses the published `main` branch, not your local checkout or a feature
+branch. Both template and updated script must be published there before using it.**
+It opens the standard Azure portal custom-deployment form; nothing deploys until
+you review and create the deployment.
 
 The runbook attempts to deploy one regional (non-zonal) Azure VM and its network
 resources. It is intended for VM sizes whose quota is approved but whose regional
@@ -20,6 +29,143 @@ The default deployment is:
 | Authentication | Azure Automation system-assigned managed identity |
 | Deployment mode | ARM incremental deployment |
 
+## Deploy the Automation setup
+
+The template automates the setup described in the
+[upstream guide](https://github.com/owaz/azure-vm-capacity-retry):
+
+| Step | What the template/portal does |
+|---|---|
+| Target resource group | Select or create a **dedicated** resource group in the deployment form. The same group hosts Automation and the eventual VM/network/disks. |
+| Automation identity | Creates a Basic Automation account with system-assigned managed identity and local/key authentication disabled. |
+| Target access | Grants that identity Contributor on the selected group only, not the subscription. Because the account is in this group, this includes its Automation resources too. |
+| Runtime/modules | Creates and links a PowerShell **7.4** Runtime Environment with the supported default **Az 12.3.0** package (includes `Az.Accounts` and `Az.Resources`). No manual module import is required. |
+| Publication | Imports the script from `runbookContentUri` directly as the **published** `deploy-with-retry` runbook and enables verbose logging. |
+| Credentials | For Windows, creates encrypted Automation credential **`vm-admin`** from secure `adminPassword` and `adminUsername` inputs; only its asset name reaches schedule/job parameters. Linux uses your SSH **public** key instead. |
+| Recurrence | Optionally creates and links one hourly cloud-job schedule, with the selected VM parameters serialized to the types the runbook accepts. It waits for publication, the credential (Windows), and RBAC creation. |
+
+This focused template uses one group; it does not create cross-subscription
+deployments, a separate management group, storage accounts, Key Vaults, deployment
+scripts, or immediate Automation jobs. For separate target and Automation resource
+groups, follow the manual setup below instead.
+
+### Prerequisites that cannot be automated here
+
+Use **Azure public cloud**, in a region supporting Automation Runtime Environments
+and PowerShell 7.4 (not Brazil Southeast or government clouds). `automationLocation`
+can differ from `vmLocation`; the default Automation location is the selected
+group's location. Subscription/region feature availability still applies.
+
+The deploying user needs resource-write/deployment permissions plus
+`Microsoft.Authorization/roleAssignments/write` on the selected group, for example
+**Owner**, or **Contributor plus User Access Administrator**. Contributor alone
+cannot grant the managed identity its role. Creating a group also requires the
+corresponding subscription permission. RBAC conditions may further restrict grants.
+
+Before any VM attempt, obtain VM-family **and regional total vCPU quota**, confirm
+SKU/image availability for your subscription, and satisfy Azure Policy, spending
+and subscription restrictions. Register `Microsoft.Automation`, `Microsoft.Compute`,
+and `Microsoft.Network` if not already registered (commands below); registration
+requires subscription-level permission. The template does not register providers,
+request quota, approve policy exemptions, install GPU drivers, or guarantee capacity.
+
+### Portal steps
+
+1. Select **Deploy to Azure** and choose your subscription and a new dedicated
+   resource group. Keep its name stable across retries and updates.
+2. Choose `automationLocation` and `vmLocation` deliberately. Keep `vmName` and
+   `vmSize` stable. The turnkey template limits both Windows and Linux names to
+   15 characters; use letters, digits and interior hyphens, not digits alone.
+3. For Windows, supply a strong, unique Azure-compliant `adminPassword` (12-123
+   characters) and a valid `adminUsername`. For Linux, select `osType=linux`,
+   leave the password empty, and supply the complete `adminSshPublicKey`.
+   Do not supply a private key. The generic ARM form cannot conditionally require
+   these OS-specific fields: do not leave the required one blank.
+4. Leave `createPublicIp=false` unless needed. Public access additionally requires
+   `adminSourceAddressPrefix`, a trusted IP or CIDR such as `203.0.113.8/32`
+   (**replace this documentation address**). Wildcards, service tags and `/0`
+   are rejected by the runbook before contacting Azure. Private access requires
+   your own controlled network path; the template does not provision Bastion,
+   peering, VPN, or an outbound gateway.
+5. Keep **`enableSchedule=false`** for the first deployment, then **Review + create**.
+   The template provisions Automation only: no VM, network resources or jobs are
+   started. Wait for successful deployment and runtime/package provisioning.
+6. Open deployment **Outputs** and use **all** values in
+   `runbookParametersForManualStart` when starting the published runbook. Leave
+   `AdminPassword` empty and use `AdminCredentialAssetName=vm-admin` for Windows.
+   Template VM inputs do **not** rewrite the script's parameter defaults.
+   Allow several minutes for identity/RBAC propagation first.
+7. **Starting the runbook or its Test pane performs a real, billable deployment.**
+   Review its structured Output and Warning/Verbose logs. Only `Status=Succeeded`
+   means the VM was deployed; `NoCapacity` is an expected miss.
+8. To automate subsequent attempts, redeploy the setup with the same account and
+   VM settings and `enableSchedule=true`. Choose a fresh `scheduleStartUtc`, at
+   least five minutes in the future **when the schedule is created**; allow ample
+   provisioning/RBAC time (the default is deployment time plus two hours).
+   `scheduleIntervalHours` is 1-24, default 1. This explicitly opts into later
+   billable attempts; no immediate job is submitted.
+
+**Stop `capacity-retry-hourly` and every other linked schedule after success or a
+terminal failure.** Open **Automation account > Schedules > schedule > Enabled >
+No**. A terminal error stops that job, **not future jobs**. There is no automatic
+schedule shutdown or cross-job lock. Ensure an attempt has finished before
+starting another; increase the interval or disable the schedule if deployments
+take longer than an hour. This template intentionally does not create four
+15-minute-offset schedules because they can overlap long-running deployments.
+Partial attempts can leave billable public IPs/disks and other dependencies;
+successful VMs continue incurring charges until stopped/deallocated or removed.
+
+### Updates and schedule lifecycle
+
+Before updating a running installation, disable the schedule and wait for active
+jobs to finish. Keep the same account, VM, network and OS settings; this is not a
+VM migration tool. Redeploying republishes the script and updates the Windows
+credential. Test before changing `azPackageVersion` to another version supported
+by Automation.
+
+Azure Automation job-schedule bindings require a **new GUID** when recreated.
+Before redeploying with `enableSchedule=true`, **unlink the existing schedule from
+the runbook** in **Runbook > Schedules**, keep it disabled, and supply a fresh
+future start time. Leave `jobScheduleId` at its new `newGuid()` default; do not
+reuse even a deleted binding's GUID. Check the schedule's enabled state and start
+time afterward before re-enabling it. Native scheduling is not fully idempotent.
+
+ARM incremental mode does not delete resources omitted by a condition:
+**redeploying `enableSchedule=false` does not stop or remove an old schedule**,
+and changing OS type does not remove a previous credential. Disable/unlink old
+schedules explicitly. The setup creates no schedule when false on a fresh install.
+
+### Public/raw content and private repositories
+
+The default template and runbook URLs point to this repository's public `main`
+branch. Azure portal and the Automation service must be able to fetch the
+respective raw HTTPS URLs **without your GitHub browser session**. A GitHub
+`blob/...` page is not script content. Do not use a private-repository raw link or
+embed a GitHub access token. For reproducible deployments, override
+`runbookContentUri` with the raw URL containing the reviewed **commit SHA**.
+For feature-branch testing, load that branch's template in **Deploy a custom
+template > Build your own template in the editor > Load file**, and set
+`runbookContentUri` to the **same branch/commit's** script URL.
+
+If you make this repository private, the public button will no longer work.
+Download `azuredeploy.json` with authorized GitHub access and load it using that
+portal editor, or host the template at an authorized HTTPS blob URL and
+URL-encode that **entire** URL (including a read-only SAS, if needed) into a
+Deploy to Azure link. Host the reviewed script separately in Azure Blob Storage
+and pass its read-only, time-limited HTTPS SAS as **`privateRunbookContentUri`**
+(which overrides the public `runbookContentUri`). It must be
+reachable by Automation, including storage firewall/network rules, for the whole
+import. This is a content-hosting prerequisite, not a resource this template
+silently creates. After import the published copy runs without fetching that URL
+again; provide a new valid URL when republishing.
+
+`privateRunbookContentUri` is a secure template input to avoid recording a SAS in
+deployment parameters/outputs, but the Automation resource's content-link metadata
+may still be visible to authorized account readers. Treat the SAS as a secret:
+short lifetime, read-only, no committed parameter files or shared deployment links.
+Never put passwords in schedule inputs. Restrict Automation author/operator access:
+runbooks in an account can retrieve its credential assets.
+
 ## How it works
 
 Each job performs one regional deployment attempt:
@@ -28,12 +174,22 @@ Each job performs one regional deployment attempt:
 2. The runbook writes its embedded ARM template to a temporary file.
 3. It deploys the VM and network resources into the target resource group.
 4. Capacity failures are treated as retryable and left for the next scheduled job.
-5. Azure throttling receives bounded exponential-backoff retries in the same job.
+5. Azure throttling receives bounded exponential-backoff retries with jitter in
+   the same job (default: two retries, maximum delay 120 seconds).
 6. Quota, authorization, policy, template, and unknown errors stop the runbook.
 7. A successful deployment optionally sends a Teams webhook notification.
 8. The temporary ARM template is removed whether the job succeeds or fails.
 
-Resource names remain stable between attempts, and the template uses incremental
+Logs use Verbose/Warning streams rather than polluting the success stream.
+Completed jobs emit one structured result including status, deployment name,
+target and diagnostic detail. Nested exception codes, deployment-record errors
+and **all** failed resource operations inform classification. Unknown or
+subscription-restriction codes remain terminal even beside a capacity error.
+`InvalidTemplateDeployment` is only a wrapper: its original preflight cause is
+not known unless Azure provides inner details; this script does not assume it
+means capacity.
+
+Resource names remain stable between attempts, and the VM template uses incremental
 mode. Repeated jobs therefore reuse previously created dependencies instead of
 creating a new VNet, NIC, NSG, or public IP each time.
 
@@ -43,8 +199,8 @@ You need:
 
 - An Azure subscription where you can create resource groups and Automation
   accounts.
-- `Owner` or `User Access Administrator` at the target resource-group scope to
-  grant the Automation account identity a role.
+- `Owner`, or resource-write access plus `User Access Administrator`, at the
+  target resource-group scope to create resources and grant the identity a role.
 - Approved quota for the selected VM family and region. The default VM requires
   36 NVads A10 v5 family vCPUs.
 - Permission under your organization's Azure Policy to create the VM and network
@@ -211,12 +367,14 @@ The runbook exposes these parameters:
 | `VmSize` | No | `Standard_NV36ads_A10_v5` | Requested Azure VM SKU. |
 | `OsType` | No | `windows` | `windows` or `linux`. |
 | `AdminUsername` | No | `azureuser` | Guest OS administrator username. |
-| `AdminPassword` | Windows | Empty | Required for Windows deployments. |
+| `AdminPassword` | Windows alternative | Empty | Legacy plaintext job input; prefer the encrypted credential asset instead. |
+| `AdminCredentialAssetName` | Windows alternative | Empty | Encrypted Automation credential name; supplies username and password. Do not combine with `AdminPassword`. |
 | `AdminSshPublicKey` | Linux | Empty | Required for Linux deployments. |
 | `VnetName` | No | `<VmName>-vnet` | VNet created or reused by the template. |
 | `VnetAddressPrefix` | No | `10.10.0.0/16` | VNet address space. |
 | `SubnetPrefix` | No | `10.10.1.0/24` | Default subnet address prefix. |
-| `CreatePublicIp` | No | `true` | Creates and attaches a Standard public IP. |
+| `CreatePublicIp` | No | `false` | Creates and attaches a Standard public IP. |
+| `AdminSourceAddressPrefix` | Public IP | Empty | Trusted single IP/CIDR for RDP/SSH. No wildcard, service tag or `/0`. Empty adds no explicit admin allow rule. |
 | `OsDiskType` | No | `Premium_LRS` | Managed OS disk storage type. |
 | `Tags` | No | Script defaults | Tags applied to all deployed resources. |
 | `TeamsWebhookUrl` | No | Empty | Sends success or terminal-failure notifications. |
@@ -238,14 +396,21 @@ VmName                     gpu-nv36-a10
 VmSize                     Standard_NV36ads_A10_v5
 OsType                     windows
 AdminUsername              azureuser
-AdminPassword              <STRONG_UNIQUE_PASSWORD>
+AdminCredentialAssetName   vm-admin
 CreatePublicIp             false
 UseManagedIdentity         true
 TreatNoCapacityAsSuccess   true
 ```
 
-For Linux, set `OsType` to `linux`, leave `AdminPassword` empty, and provide the
-full SSH public key in `AdminSshPublicKey`.
+For Windows manual setup, first create an encrypted credential under
+**Automation account > Shared Resources > Credentials > Add a credential**,
+using your guest administrator username and password; set
+`AdminCredentialAssetName` to that asset name. The turnkey template creates
+`vm-admin` automatically. Do not put that password in schedule parameters.
+
+For Linux, set `OsType` to `linux`, leave both `AdminPassword` and
+`AdminCredentialAssetName` empty, and provide the full SSH public key in
+`AdminSshPublicKey`. The Linux image is Ubuntu Server 24.04 LTS.
 
 ## 7. Test the runbook
 
@@ -260,8 +425,8 @@ Expected job states:
 
 | Outcome | Job state |
 |---|---|
-| VM deployed | Completed |
-| No regional capacity and `TreatNoCapacityAsSuccess=true` | Completed |
+| VM deployed (`Status=Succeeded`) | Completed |
+| No regional capacity and `TreatNoCapacityAsSuccess=true` (`Status=NoCapacity`) | Completed |
 | No regional capacity and `TreatNoCapacityAsSuccess=false` | Failed |
 | Quota, authorization, policy, template, or unknown error | Failed |
 
@@ -287,7 +452,11 @@ minutes, for example `00`, `15`, `30`, and `45` minutes past the hour. Avoid a
 shorter interval unless you add overlap protection or use an external scheduler
 such as Logic Apps.
 
-After the VM deploys successfully, disable every linked schedule immediately:
+There is no overlap protection; four offset schedules are not created by the
+turnkey template. Only use them if you can guarantee attempts do not overlap.
+
+After the VM deploys successfully **or a terminal failure requires intervention**,
+disable every linked schedule immediately:
 
 1. Open **Automation account > Schedules**.
 2. Select each schedule.
@@ -297,13 +466,20 @@ After the VM deploys successfully, disable every linked schedule immediately:
 
 - Prefer `CreatePublicIp=false` and connect through an existing private network,
   Azure Bastion, or another controlled access path.
-- When `CreatePublicIp=true`, the embedded NSG permits RDP or SSH from `*`. This
-  is convenient for testing but too broad for production. Restrict the source
-  address in the script before production use.
-- `AdminPassword`, `AdminSshPublicKey`, and `TeamsWebhookUrl` are string runbook
-  parameters. Treat job-start and schedule parameter access as sensitive. Limit
-  Automation account access, never place real secrets in source control, and
-  prefer Key Vault or encrypted Automation assets for a hardened deployment.
+- When `CreatePublicIp=true`, explicitly provide the trusted source IP/CIDR in
+  `AdminSourceAddressPrefix`. Without a source, no explicit RDP/SSH NSG rule is
+  added. Standard NSG default rules still apply. If retrying an older public-IP
+  deployment, explicitly preserve `CreatePublicIp=true` to avoid detaching its
+  IP; an omitted source removes its former explicit admin rule.
+- `AdminPassword` and `TeamsWebhookUrl` are compatibility string parameters;
+  never save them in job/schedule inputs. Use `AdminCredentialAssetName` for
+  Windows. SSH public keys are not secrets; never supply an SSH private key.
+  Logs redact known password/webhook values, but Azure diagnostics can contain
+  other sensitive metadata: restrict access to job and deployment records.
+- Teams notification is optional for manually configured jobs, not provisioned
+  by the setup template. The endpoint must accept MessageCard JSON; workflow
+  webhooks may require different payloads. Notification failure does not alter
+  the deployment result.
 - Grant the managed identity Contributor only on the target resource group.
 - Rotate a Windows administrator password if it may have appeared in job input,
   screenshots, shell history, or support logs.
@@ -353,6 +529,10 @@ enabled, try another supported VM size or region, or work with Microsoft support
 on a capacity request. This runbook intentionally does not sweep availability
 zones.
 
+`NotAvailableForSubscription`, quota and policy codes are terminal. Do not
+assume a subscription SKU restriction can be fixed by retrying. A terminal or
+unknown code wins over a capacity code in mixed failure details.
+
 ### Missing Az cmdlet
 
 Open the linked Runtime Environment and verify that its Az package is installed.
@@ -379,8 +559,34 @@ az group delete \
 Do not delete a shared resource group. Remove only the resources owned by this
 deployment when other workloads use the same group.
 
+For the turnkey setup, the dedicated target group **also contains Automation and
+its credential/runbook/schedule**; deleting the group removes all of them. Disable
+schedules and wait for jobs first. Keep a group's unrelated resources intact.
+
+## Offline validation
+
+Run the dependency-free mocked checks from the repository root:
+
+```powershell
+powershell -NoProfile -File .\tests\Test-DeployWithRetry.ps1
+```
+
+They exercise the runbook without loading Az or calling Azure, parse both ARM
+templates, check expression delimiters, setup dependencies, secret boundaries,
+schedule opt-in behavior, parameter names/serialization, and the portal link.
+Windows PowerShell 5.1 is sufficient for these offline checks; **the deployed
+runtime is PowerShell 7.4**. These checks do not prove Azure deployment success,
+SKU capacity, credentials, RBAC propagation or policy compliance. No live Azure
+deployment validation is claimed. ARM JSON is the maintained deployable source;
+there is no Bicep compilation step.
+
 ## Microsoft documentation
 
+- [Deploy to Azure button and private template hosting](https://learn.microsoft.com/azure/azure-resource-manager/templates/deploy-to-azure-button)
+- [Runtime Environment creation and published-runbook REST examples](https://learn.microsoft.com/azure/automation/manage-runtime-environment)
+- [Automation ARM resource reference (2024-10-23)](https://learn.microsoft.com/azure/templates/microsoft.automation/2024-10-23/automationaccounts)
+- [Runbook publication/runtime resource properties](https://learn.microsoft.com/azure/templates/microsoft.automation/2024-10-23/automationaccounts/runbooks)
+- [Credential resource properties](https://learn.microsoft.com/azure/templates/microsoft.automation/2024-10-23/automationaccounts/credentials)
 - [Create an Azure Automation account](https://learn.microsoft.com/azure/automation/quickstarts/create-azure-automation-account-portal)
 - [Use a system-assigned managed identity](https://learn.microsoft.com/azure/automation/enable-managed-identity-for-automation)
 - [Manage Runtime Environments and linked runbooks](https://learn.microsoft.com/azure/automation/manage-runtime-environment)
