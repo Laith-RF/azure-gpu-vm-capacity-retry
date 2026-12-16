@@ -94,24 +94,17 @@
     "enableSchedule": {
       "type": "bool",
       "defaultValue": false,
-      "metadata": { "description": "BILLABLE VM ATTEMPTS: opt in to an hourly recurring schedule. False creates no schedule/binding and never starts a job. False does NOT delete or disable an existing schedule on incremental redeployment." }
+      "metadata": { "description": "BILLABLE VM ATTEMPTS: opt in to four linked hourly schedules staggered by 15 minutes in Gulf Standard Time (UTC+4). False creates no schedules or bindings and does NOT disable existing schedules." }
     },
     "scheduleStartUtc": {
       "type": "string",
-      "defaultValue": "[dateTimeAdd(utcNow(), 'PT2H')]",
-      "metadata": { "description": "Future UTC ISO 8601 start, e.g. 2027-01-15T12:00:00Z. Must still be at least 5 minutes ahead when Azure creates the schedule; allow runtime provisioning and RBAC propagation time." }
-    },
-    "scheduleIntervalHours": {
-      "type": "int",
-      "defaultValue": 1,
-      "minValue": 1,
-      "maxValue": 24,
-      "metadata": { "description": "Hours between attempts. Do not overlap jobs targeting the same VM; no distributed lock or automatic schedule shutdown is implemented." }
+      "defaultValue": "[replace(dateTimeAdd(utcNow('u'), 'PT2H', 'u'), ' ', 'T')]",
+      "metadata": { "description": "First start in UTC, e.g. 2027-01-15T12:00:00Z for 16:00 Gulf Standard Time. The next starts are 15, 30 and 45 minutes later. Allow setup time so the first start is still at least 5 minutes in the future at creation." }
     },
     "jobScheduleId": {
       "type": "string",
       "defaultValue": "[newGuid()]",
-      "metadata": { "description": "Fresh GUID for a new job-schedule binding. Before redeploying a linked schedule, disable it and unlink its old binding. Never reuse a previous GUID, even after deleting its binding." }
+      "metadata": { "description": "Fresh GUID seed for the four job-schedule bindings. Leave this at its generated default. Disable schedules and unlink old bindings before redeploying; never reuse an old seed." }
     }
   },
   "functions": [
@@ -132,7 +125,8 @@
     "runbookName": "deploy-with-retry",
     "runtimeName": "PowerShell-74-Az",
     "credentialName": "vm-admin",
-    "scheduleName": "capacity-retry-hourly",
+    "scheduleNames": ["capacity-retry-hourly-00", "capacity-retry-hourly-15", "capacity-retry-hourly-30", "capacity-retry-hourly-45"],
+    "scheduleOffsets": ["PT0M", "PT15M", "PT30M", "PT45M"],
     "existingSubnetResourceGroup": "[if(empty(parameters('existingSubnetResourceId')), resourceGroup().name, split(parameters('existingSubnetResourceId'), '/')[4])]",
     "subnetAccessDeploymentName": "[format('capacity-subnet-access-{0}', uniqueString(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))))]",
     "contributorRoleId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')]",
@@ -258,13 +252,14 @@
       "condition": "[parameters('enableSchedule')]",
       "type": "Microsoft.Automation/automationAccounts/schedules",
       "apiVersion": "2024-10-23",
-      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('scheduleName'))]",
+      "copy": { "name": "retrySchedules", "count": "[length(variables('scheduleNames'))]" },
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), variables('scheduleNames')[copyIndex()])]",
       "properties": {
         "description": "Opt-in capacity attempts. Disable manually after success or terminal failure; do not overlap jobs.",
         "frequency": "Hour",
-        "interval": "[parameters('scheduleIntervalHours')]",
-        "startTime": "[parameters('scheduleStartUtc')]",
-        "timeZone": "Etc/UTC"
+        "interval": 1,
+        "startTime": "[replace(dateTimeAdd(parameters('scheduleStartUtc'), variables('scheduleOffsets')[copyIndex()], 'u'), ' ', 'T')]",
+        "timeZone": "Asia/Dubai"
       },
       "dependsOn": [
         "[resourceId('Microsoft.Automation/automationAccounts/runbooks', parameters('automationAccountName'), variables('runbookName'))]",
@@ -277,14 +272,15 @@
       "condition": "[parameters('enableSchedule')]",
       "type": "Microsoft.Automation/automationAccounts/jobSchedules",
       "apiVersion": "2024-10-23",
-      "name": "[format('{0}/{1}', parameters('automationAccountName'), parameters('jobScheduleId'))]",
+      "copy": { "name": "retryScheduleBindings", "count": "[length(variables('scheduleNames'))]" },
+      "name": "[format('{0}/{1}', parameters('automationAccountName'), guid(parameters('jobScheduleId'), variables('scheduleNames')[copyIndex()]))]",
       "properties": {
-        "schedule": { "name": "[variables('scheduleName')]" },
+        "schedule": { "name": "[variables('scheduleNames')[copyIndex()]]" },
         "runbook": { "name": "[variables('runbookName')]" },
         "parameters": "[variables('runbookParameters')]"
       },
       "dependsOn": [
-        "[resourceId('Microsoft.Automation/automationAccounts/schedules', parameters('automationAccountName'), variables('scheduleName'))]"
+        "[resourceId('Microsoft.Automation/automationAccounts/schedules', parameters('automationAccountName'), variables('scheduleNames')[copyIndex()])]"
       ]
     }
   ],
@@ -295,7 +291,7 @@
     "subscriptionId": { "type": "string", "value": "[subscription().subscriptionId]" },
     "runbookName": { "type": "string", "value": "[variables('runbookName')]" },
     "windowsCredentialAssetName": { "type": "string", "value": "[if(equals(parameters('osType'), 'windows'), variables('credentialName'), '')]" },
-    "scheduleName": { "type": "string", "value": "[if(parameters('enableSchedule'), variables('scheduleName'), '')]" },
+    "scheduleNames": { "type": "array", "value": "[if(parameters('enableSchedule'), variables('scheduleNames'), json('[]'))]" },
     "runbookParametersForManualStart": {
       "type": "object",
       "value": {

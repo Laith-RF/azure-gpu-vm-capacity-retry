@@ -41,7 +41,7 @@ The template automates the setup described in the
 | Runtime/modules | Creates and links a PowerShell **7.4** Runtime Environment with the supported default **Az 12.3.0** package (includes `Az.Accounts` and `Az.Resources`). No manual module import is required. |
 | Publication | Imports the script from `runbookContentUri` directly as the **published** `deploy-with-retry` runbook and enables verbose logging. |
 | Credentials | For Windows, creates encrypted Automation credential **`vm-admin`** from secure `adminPassword` and `adminUsername` inputs; only its asset name reaches schedule/job parameters. Linux uses your SSH **public** key instead. |
-| Recurrence | Optionally creates and links one hourly cloud-job schedule, with the selected VM parameters serialized to the types the runbook accepts. It waits for publication, the credential (Windows), and RBAC creation. |
+| Recurrence | Optionally creates four hourly schedules in Gulf Standard Time (UTC+4), staggered by 15 minutes. Each is linked to the published runbook with the same VM parameters after publication, credential setup (Windows), and RBAC creation. |
 
 This focused template uses one group for Automation and the VM; it does not create cross-subscription
 deployments, a separate management group, storage accounts, Key Vaults, deployment
@@ -102,20 +102,23 @@ request quota, approve policy exemptions, install GPU drivers, or guarantee capa
 7. **Starting the runbook or its Test pane performs a real, billable deployment.**
    Review its structured Output and Warning/Verbose logs. Only `Status=Succeeded`
    means the VM was deployed; `NoCapacity` is an expected miss.
-8. To automate subsequent attempts, redeploy the setup with the same account and
-   VM settings and `enableSchedule=true`. Choose a fresh `scheduleStartUtc`, at
-   least five minutes in the future **when the schedule is created**; allow ample
-   provisioning/RBAC time (the default is deployment time plus two hours).
-   `scheduleIntervalHours` is 1-24, default 1. This explicitly opts into later
-   billable attempts; no immediate job is submitted.
+8. For scheduled attempts, set `enableSchedule=true` when deploying or
+   redeploying the setup. `scheduleStartUtc` sets the first start in UTC;
+   allow provisioning/RBAC time (default: two hours after deployment starts).
+   The first start must still be at least five minutes ahead when Azure creates
+   the schedule. For example, `2027-01-15T12:00:00Z` gives **16:00, 16:15,
+   16:30, and 16:45 Gulf Standard Time** (`Asia/Dubai`, UTC+4), then those same
+   minute offsets each hour. The schedules are named `capacity-retry-hourly-00`,
+   `-15`, `-30`, and `-45` (offsets from the first start, not clock minutes).
+   This opts into future billable attempts; no immediate job is submitted.
 
-**Stop `capacity-retry-hourly` and every other linked schedule after success or a
-terminal failure.** Open **Automation account > Schedules > schedule > Enabled >
-No**. A terminal error stops that job, **not future jobs**. There is no automatic
-schedule shutdown or cross-job lock. Ensure an attempt has finished before
-starting another; increase the interval or disable the schedule if deployments
-take longer than an hour. This template intentionally does not create four
-15-minute-offset schedules because they can overlap long-running deployments.
+**Disable all four schedules after success or a terminal failure.** Open
+**Automation account > Schedules > schedule > Enabled > No** for each one.
+A terminal error stops that job, **not future jobs**. The schedules fire on time
+offsets, not when the previous job finishes. There is no cross-job lock or
+automatic shutdown. If attempts might last 15 minutes or more, keep only one
+hourly schedule enabled, or disable all of them and run manually if even hourly
+jobs might overlap.
 Partial attempts can leave billable public IPs/disks and other dependencies;
 successful VMs continue incurring charges until stopped/deallocated or removed.
 
@@ -188,18 +191,19 @@ resources: the runbook still manages its own NIC and per-VM NSG.
 
 ### Updates and schedule lifecycle
 
-Before updating a running installation, disable the schedule and wait for active
+Before updating a running installation, disable all schedules and wait for active
 jobs to finish. Keep the same account, VM, network and OS settings; this is not a
 VM migration tool. Redeploying republishes the script and updates the Windows
 credential. Test before changing `azPackageVersion` to another version supported
 by Automation.
 
-Azure Automation job-schedule bindings require a **new GUID** when recreated.
-Before redeploying with `enableSchedule=true`, **unlink the existing schedule from
-the runbook** in **Runbook > Schedules**, keep it disabled, and supply a fresh
-future start time. Leave `jobScheduleId` at its new `newGuid()` default; do not
-reuse even a deleted binding's GUID. Check the schedule's enabled state and start
-time afterward before re-enabling it. Native scheduling is not fully idempotent.
+Before redeploying with `enableSchedule=true`, **unlink old schedules** in
+**Runbook > Schedules** and keep them disabled. This includes the legacy
+`capacity-retry-hourly` schedule, which is not removed by redeployment. If the
+four offset schedules already exist, delete those unlinked schedule definitions
+before recreating them with a fresh future start time. Leave `jobScheduleId` at
+its generated default; it seeds four distinct binding GUIDs and must not be
+reused. Review all four bindings and next run times before allowing jobs to run.
 
 ARM incremental mode does not delete resources omitted by a condition:
 **redeploying `enableSchedule=false` does not stop or remove an old schedule**,
@@ -521,14 +525,9 @@ codes.
 7. Enter the same tested parameter values, then select **OK**.
 8. Confirm the schedule is linked and enabled.
 
-The smallest native Azure Automation schedule interval is one hour. To attempt
-every 15 minutes, create four hourly schedules with start times offset by 15
-minutes, for example `00`, `15`, `30`, and `45` minutes past the hour. Avoid a
-shorter interval unless you add overlap protection or use an external scheduler
-such as Logic Apps.
-
-There is no overlap protection; four offset schedules are not created by the
-turnkey template. Only use them if you can guarantee attempts do not overlap.
+To reproduce the template's 15-minute cadence in the portal, create four hourly
+schedules with starts 15 minutes apart, using the Dubai (UTC+4) time zone.
+Only enable all four if attempts will not overlap.
 
 After the VM deploys successfully **or a terminal failure requires intervention**,
 disable every linked schedule immediately:

@@ -657,10 +657,28 @@ Invoke-Test 'Schedule waits for publication, credentials and target RBAC' {
     foreach ($dependency in @('runbooks', 'credentials', 'roleAssignments')) {
         Assert-True (($schedule.dependsOn -join ' ').Contains($dependency)) "Missing schedule prerequisite: $dependency"
     }
-    Assert-True (($binding.dependsOn -join ' ').Contains('schedules')) 'Binding can precede its schedule.'
-    Assert-True ($schedule.properties.frequency -eq 'Hour' -and
-        $setup.parameters.scheduleIntervalHours.minValue -ge 1 -and
-        $setup.parameters.scheduleStartUtc.defaultValue -eq "[dateTimeAdd(utcNow(), 'PT2H')]") 'Invalid cadence or unsafe initial timing.'
+    $scheduleId = "[resourceId('Microsoft.Automation/automationAccounts/schedules', parameters('automationAccountName'), variables('scheduleNames')[copyIndex()])]"
+    Assert-True ($binding.dependsOn -contains $scheduleId) 'Binding can precede its matching schedule.'
+}
+
+Invoke-Test 'Four linked hourly schedules are staggered in Gulf Standard Time' {
+    $schedule = Get-SetupResource 'Microsoft.Automation/automationAccounts/schedules'
+    $binding = Get-SetupResource 'Microsoft.Automation/automationAccounts/jobSchedules'
+    $names = @($setup.variables.scheduleNames)
+    $offsets = @($setup.variables.scheduleOffsets | ForEach-Object { [System.Xml.XmlConvert]::ToTimeSpan($_).TotalMinutes })
+    Assert-True ($names.Count -eq 4 -and @($names | Sort-Object -Unique).Count -eq 4 -and
+        ($offsets -join ',') -eq '0,15,30,45') 'Expected four distinct quarter-hour slots.'
+    $count = "[length(variables('scheduleNames'))]"
+    Assert-True ($schedule.copy.count -eq $count -and $binding.copy.count -eq $count) 'Schedules and bindings must cover the same four slots.'
+    $slot = "variables('scheduleNames')[copyIndex()]"
+    Assert-True ($schedule.name.Contains($slot) -and $binding.properties.schedule.name -eq "[$slot]" -and
+        $binding.properties.runbook.name -eq "[variables('runbookName')]" -and
+        $binding.properties.parameters -eq "[variables('runbookParameters')]") 'Each slot must link to the runbook with the same inputs.'
+    Assert-True ($schedule.properties.frequency -eq 'Hour' -and $schedule.properties.interval -eq 1 -and
+        $schedule.properties.timeZone -ceq 'Asia/Dubai' -and
+        $schedule.properties.startTime.Contains("dateTimeAdd(parameters('scheduleStartUtc'), variables('scheduleOffsets')[copyIndex()]") -and
+        $setup.parameters.scheduleStartUtc.defaultValue.Contains("dateTimeAdd(utcNow('u'), 'PT2H'")) 'Invalid cadence, zone, or initial timing.'
+    Assert-True ($binding.name.Contains("guid(parameters('jobScheduleId'), $slot)")) 'Bindings must have distinct GUIDs derived from the fresh seed.'
     Assert-True ($setup.parameters.jobScheduleId.defaultValue -eq '[newGuid()]') 'Binding can reuse a deleted job-schedule GUID.'
 }
 
