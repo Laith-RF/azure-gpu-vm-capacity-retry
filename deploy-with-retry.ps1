@@ -14,6 +14,12 @@
     Existing schedules are NOT disabled automatically: disable them after success.
     Do not overlap jobs targeting the same VM or network.
 
+    ExistingSubnetResourceId uses an existing subnet without redeploying its
+    VNet, subnet or subnet NSG. Otherwise this runbook manages its own VNet.
+    Existing-subnet mode attaches the runbook's NSG to its NIC instead.
+    The subnet must be in the VM's subscription and region; the identity needs
+    subnet read/join permission. This does not migrate an existing VM between VNets.
+
     AdminPassword and TeamsWebhookUrl remain string parameters for compatibility.
     Do not save secrets in source control or expose job/schedule inputs. Prefer
     AdminCredentialAssetName for Windows credentials in Azure Automation; the
@@ -53,7 +59,8 @@ param(
     [ValidateRange(0, 10)]
     [int]$MaxThrottleRetries = 2,
     [bool]$UseManagedIdentity = $true,
-    [bool]$TreatNoCapacityAsSuccess = $true
+    [bool]$TreatNoCapacityAsSuccess = $true,
+    [string]$ExistingSubnetResourceId = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -299,6 +306,7 @@ function Get-DeploymentTemplateJson {
     "vnetName": { "type": "string" },
     "vnetAddressPrefix": { "type": "string" },
     "subnetPrefix": { "type": "string" },
+    "existingSubnetResourceId": { "type": "string", "defaultValue": "" },
     "createPublicIp": { "type": "bool", "defaultValue": false },
     "adminSourceAddressPrefix": { "type": "string", "defaultValue": "" },
     "osDiskType": { "type": "string" },
@@ -309,8 +317,9 @@ function Get-DeploymentTemplateJson {
     "adminRuleName": "[if(equals(parameters('osType'), 'windows'), 'Allow-RDP-Inbound', 'Allow-SSH-Inbound')]",
     "imageReference": "[if(equals(parameters('osType'), 'windows'), createObject('publisher', 'MicrosoftWindowsServer', 'offer', 'WindowsServer', 'sku', '2022-datacenter-azure-edition', 'version', 'latest'), createObject('publisher', 'Canonical', 'offer', 'ubuntu-24_04-lts', 'sku', 'server', 'version', 'latest'))]",
     "subnetName": "default",
+    "subnetId": "[if(empty(parameters('existingSubnetResourceId')), format('{0}/subnets/{1}', resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName')), variables('subnetName')), parameters('existingSubnetResourceId'))]",
     "nicName": "[format('{0}-nic', parameters('vmName'))]",
-    "nsgName": "[format('{0}-nsg', parameters('vmName'))]",
+    "nsgName": "[if(empty(parameters('existingSubnetResourceId')), format('{0}-nsg', parameters('vmName')), format('{0}-nic-nsg', parameters('vmName')))]",
     "pipName": "[format('{0}-pip', parameters('vmName'))]",
     "adminRule": {
       "name": "[variables('adminRuleName')]",
@@ -338,6 +347,7 @@ function Get-DeploymentTemplateJson {
       }
     },
     {
+      "condition": "[empty(parameters('existingSubnetResourceId'))]",
       "type": "Microsoft.Network/virtualNetworks",
       "apiVersion": "2023-11-01",
       "name": "[parameters('vnetName')]",
@@ -374,11 +384,12 @@ function Get-DeploymentTemplateJson {
       "location": "[parameters('location')]",
       "tags": "[parameters('tags')]",
       "properties": {
+        "networkSecurityGroup": "[if(empty(parameters('existingSubnetResourceId')), null(), createObject('id', resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))))]",
         "ipConfigurations": [{
           "name": "ipconfig1",
           "properties": {
             "subnet": {
-              "id": "[format('{0}/subnets/{1}', resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName')), variables('subnetName'))]"
+              "id": "[variables('subnetId')]"
             },
             "privateIPAllocationMethod": "Dynamic",
             "publicIPAddress": "[if(parameters('createPublicIp'), createObject('id', resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))), null())]"
@@ -386,6 +397,7 @@ function Get-DeploymentTemplateJson {
         }]
       },
       "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))]",
         "[resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))]",
         "[resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName'))]"
       ]
@@ -430,6 +442,7 @@ function New-TemplateParameterObject {
         vnetName = $(if ([string]::IsNullOrWhiteSpace($VnetName)) { "$VmName-vnet" } else { $VnetName })
         vnetAddressPrefix = $VnetAddressPrefix
         subnetPrefix = $SubnetPrefix
+        existingSubnetResourceId = $ExistingSubnetResourceId
         createPublicIp = $CreatePublicIp
         adminSourceAddressPrefix = $AdminSourceAddressPrefix
         osDiskType = $OsDiskType
@@ -505,6 +518,14 @@ function Invoke-Cycle {
 }
 
 function Assert-RunbookParameters {
+    if (-not [string]::IsNullOrEmpty($ExistingSubnetResourceId)) {
+        if ($ExistingSubnetResourceId -notmatch '\A/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourceGroups/[^/?#\s]+/providers/Microsoft\.Network/virtualNetworks/[^/?#\s]+/subnets/[^/?#\s]+\z') {
+            throw 'ExistingSubnetResourceId must be a full Azure subnet resource ID: /subscriptions/<guid>/resourceGroups/<group>/providers/Microsoft.Network/virtualNetworks/<vnet>/subnets/<subnet>.'
+        }
+        if (-not [string]::IsNullOrWhiteSpace($VnetName)) {
+            throw 'ExistingSubnetResourceId cannot be combined with VnetName. Leave VnetName empty to avoid ambiguity.'
+        }
+    }
     if ($OsType -eq 'windows' -and $VmName.Length -gt 15) {
         throw 'Windows VM computer names must not exceed 15 characters.'
     }
@@ -582,6 +603,15 @@ function Invoke-CapacityRetryRunbook {
         }
         if ([string]::IsNullOrWhiteSpace($context.Subscription.Id)) {
             throw 'No Azure subscription is selected. Supply SubscriptionId.'
+        }
+        if (-not [string]::IsNullOrEmpty($ExistingSubnetResourceId) -and
+            $ExistingSubnetResourceId.Split('/')[2] -ine $context.Subscription.Id) {
+            throw 'ExistingSubnetResourceId must belong to the selected VM subscription. Cross-subscription networking is not supported by this runbook.'
+        }
+        if (-not [string]::IsNullOrEmpty($ExistingSubnetResourceId)) {
+            Write-Log "Using existing subnet $ExistingSubnetResourceId; its VNet/subnet configuration will not be redeployed."
+        } else {
+            Write-Log 'Using managed-network mode; the runbook will deploy its VNet and subnet.'
         }
 
         $templatePath = Join-Path ([IO.Path]::GetTempPath()) "capacity-retry-$([Guid]::NewGuid().ToString('N')).json"

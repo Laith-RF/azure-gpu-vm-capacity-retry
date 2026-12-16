@@ -34,15 +34,16 @@ The template automates the setup described in the
 
 | Step | What the template/portal does |
 |---|---|
-| Target resource group | Select or create a **dedicated** resource group in the deployment form. The same group hosts Automation and the eventual VM/network/disks. |
+| Target resource group | Select or create a **dedicated** resource group in the deployment form. The same group hosts Automation and the eventual VM/owned network resources/disks. An existing subnet may be in another group. |
 | Automation identity | Creates a Basic Automation account with system-assigned managed identity and local/key authentication disabled. |
 | Target access | Grants that identity Contributor on the selected group only, not the subscription. Because the account is in this group, this includes its Automation resources too. |
+| Existing network access | When `existingSubnetResourceId` is supplied, optionally grants Network Contributor on that subnet only. It does not redeploy the existing VNet, subnet or subnet NSG. |
 | Runtime/modules | Creates and links a PowerShell **7.4** Runtime Environment with the supported default **Az 12.3.0** package (includes `Az.Accounts` and `Az.Resources`). No manual module import is required. |
 | Publication | Imports the script from `runbookContentUri` directly as the **published** `deploy-with-retry` runbook and enables verbose logging. |
 | Credentials | For Windows, creates encrypted Automation credential **`vm-admin`** from secure `adminPassword` and `adminUsername` inputs; only its asset name reaches schedule/job parameters. Linux uses your SSH **public** key instead. |
 | Recurrence | Optionally creates and links one hourly cloud-job schedule, with the selected VM parameters serialized to the types the runbook accepts. It waits for publication, the credential (Windows), and RBAC creation. |
 
-This focused template uses one group; it does not create cross-subscription
+This focused template uses one group for Automation and the VM; it does not create cross-subscription
 deployments, a separate management group, storage accounts, Key Vaults, deployment
 scripts, or immediate Automation jobs. For separate target and Automation resource
 groups, follow the manual setup below instead.
@@ -59,6 +60,10 @@ The deploying user needs resource-write/deployment permissions plus
 **Owner**, or **Contributor plus User Access Administrator**. Contributor alone
 cannot grant the managed identity its role. Creating a group also requires the
 corresponding subscription permission. RBAC conditions may further restrict grants.
+For an existing subnet in another group, automatic access grants additionally
+require deployment-write permission on its group and role-assignment permission
+on the subnet. Use `grantExistingSubnetAccess=false` when access is already
+granted or must be managed separately by the networking team.
 
 Before any VM attempt, obtain VM-family **and regional total vCPU quota**, confirm
 SKU/image availability for your subscription, and satisfy Azure Policy, spending
@@ -84,7 +89,8 @@ request quota, approve policy exemptions, install GPU drivers, or guarantee capa
    (**replace this documentation address**). Wildcards, service tags and `/0`
    are rejected by the runbook before contacting Azure. Private access requires
    your own controlled network path; the template does not provision Bastion,
-   peering, VPN, or an outbound gateway.
+   peering, VPN, or an outbound gateway. To use an existing VNet, also set
+   `existingSubnetResourceId` to the desired subnet's full resource ID (see below).
 5. Keep **`enableSchedule=false`** for the first deployment, then **Review + create**.
    The template provisions Automation only: no VM, network resources or jobs are
    started. Wait for successful deployment and runtime/package provisioning.
@@ -112,6 +118,73 @@ take longer than an hour. This template intentionally does not create four
 15-minute-offset schedules because they can overlap long-running deployments.
 Partial attempts can leave billable public IPs/disks and other dependencies;
 successful VMs continue incurring charges until stopped/deallocated or removed.
+
+### Use an existing VNet and subnet
+
+Set **`ExistingSubnetResourceId`** on the runbook, or
+**`existingSubnetResourceId`** in the Deploy to Azure form. A VNet contains
+multiple subnets, so the option takes the exact subnet resource ID rather than
+guessing a subnet from a VNet name:
+
+```text
+/subscriptions/<subscription-id>/resourceGroups/<network-resource-group>/providers/Microsoft.Network/virtualNetworks/<vnet-name>/subnets/<subnet-name>
+```
+
+Find it with this read-only Azure CLI command:
+
+```bash
+az network vnet subnet show --resource-group <network-resource-group> --vnet-name <vnet-name> --name <subnet-name> --query id --output tsv
+```
+
+| Selection | Runbook behavior |
+|---|---|
+| Empty existing-subnet ID (default) | Deploys its managed VNet and `default` subnet, using `VnetName` or `<VmName>-vnet`, and attaches its NSG to that subnet. Use this only for networks owned by this deployment. |
+| Existing-subnet ID supplied | Does **not** create or redeploy a VNet/subnet or change its subnet NSG, route table, address space or delegation. Creates/updates the VM's NIC in the selected subnet and attaches its own `<VmName>-nic-nsg` to that NIC. |
+
+Leave `VnetName` **empty** in existing-subnet mode; combining both options is
+rejected. `VnetAddressPrefix` and `SubnetPrefix` are unused in this mode.
+Without an existing-subnet ID, setting `VnetName` still **manages** that VNet:
+it is not a read-only way to adopt a shared production network.
+
+The existing subnet must be in the **same subscription and region as the VM**.
+Another resource group is supported. It must allow ordinary VM NICs and have
+free addresses; existing delegation, Azure Policy and subnet security still
+apply. The identity needs subnet read and `Microsoft.Network/virtualNetworks/subnets/join/action`
+permission in addition to its VM-group Contributor role.
+
+The setup template's `grantExistingSubnetAccess=true` default creates a nested
+**RBAC-only deployment** in the subnet's resource group and grants **Network
+Contributor at that subnet's scope**. This changes IAM, not network configuration.
+The networking team can instead supply an existing inherited grant or a narrower
+custom role with the necessary read/join actions and set that option to `false`.
+For an existing Automation account, an authorized administrator can grant access
+without redeploying the setup:
+
+```bash
+az role assignment create --assignee-object-id "<automation-account-principal-id>" --assignee-principal-type ServicePrincipal --role "Network Contributor" --scope "<full-subnet-resource-id>"
+```
+
+Allow RBAC propagation before starting jobs. The runbook's NIC-level NSG still
+requires an explicit trusted `AdminSourceAddressPrefix` for public access.
+**Both NIC and existing subnet NSG rules apply**; adding a NIC rule does not
+override a deny rule on the shared subnet. No shared NSG is modified.
+
+For an existing installation, disable schedules, wait for active jobs, then
+replace the script and **Save > Publish**. Update **every linked schedule's
+parameters** to include `ExistingSubnetResourceId`, and remove any saved
+`VnetName` value. Relink a schedule with the new parameters if necessary. Updating
+the published script alone leaves old schedule inputs unchanged and therefore
+does not opt existing jobs into the new mode. Test one controlled real attempt
+with the intended parameters before re-enabling recurrence.
+
+This option does **not** migrate an existing VM/NIC between VNets or change
+availability-set membership. If `VmName`/`<VmName>-nic` already belong to a workload,
+confirm their existing VNet/availability-set constraints before reuse. An ID in a
+different VNet is not a workaround for `SubnetsNotInSameVnet`; use the correct
+existing subnet, or plan a separate migration. No resources are deleted when
+switching modes, and an older managed VNet is not removed automatically.
+Use deployment-owned VM/NIC/NSG names, not names belonging to unrelated production
+resources: the runbook still manages its own NIC and per-VM NSG.
 
 ### Updates and schedule lifecycle
 
@@ -170,7 +243,8 @@ Each job performs one regional deployment attempt:
 
 1. Azure Automation authenticates with its system-assigned managed identity.
 2. The runbook writes its embedded ARM template to a temporary file.
-3. It deploys the VM and network resources into the target resource group.
+3. It deploys the VM and owned network resources into the target resource group;
+   an optional existing subnet is referenced without redeploying its network.
 4. Capacity failures are treated as retryable and left for the next scheduled job.
 5. Azure throttling receives bounded exponential-backoff retries with jitter in
    the same job (default: two retries, maximum delay 120 seconds).
@@ -370,9 +444,10 @@ The runbook exposes these parameters:
 | `AdminPassword` | Windows alternative | Empty | Legacy plaintext job input; prefer the encrypted credential asset instead. |
 | `AdminCredentialAssetName` | Windows alternative | Empty | Encrypted Automation credential name; supplies username and password. Do not combine with `AdminPassword`. |
 | `AdminSshPublicKey` | Linux | Empty | Required for Linux deployments. |
-| `VnetName` | No | `<VmName>-vnet` | VNet created or reused by the template. |
-| `VnetAddressPrefix` | No | `10.10.0.0/16` | VNet address space. |
-| `SubnetPrefix` | No | `10.10.1.0/24` | Default subnet address prefix. |
+| `ExistingSubnetResourceId` | No | Empty | Full existing subnet resource ID; skips shared VNet/subnet deployment. Same VM subscription/region; another group is supported. |
+| `VnetName` | No | `<VmName>-vnet` | Managed VNet to deploy. Leave empty when using `ExistingSubnetResourceId`. |
+| `VnetAddressPrefix` | No | `10.10.0.0/16` | Managed VNet address space; unused with an existing subnet. |
+| `SubnetPrefix` | No | `10.10.1.0/24` | Managed `default` subnet prefix; unused with an existing subnet. |
 | `CreatePublicIp` | No | `false` | Creates and attaches a Standard public IP. |
 | `AdminSourceAddressPrefix` | Public IP | Empty | Trusted single IP/CIDR for RDP/SSH. No wildcard, service tag or `/0`. Empty adds no explicit admin allow rule. |
 | `OsDiskType` | No | `Premium_LRS` | Managed OS disk storage type. |
@@ -545,6 +620,20 @@ after resolving terminal errors. If Azure still supplies only the wrapper, use
 the Activity log or provide Microsoft support with the tracking ID and UTC time;
 the underlying rejection cannot be inferred safely from that wrapper alone.
 
+### `SubnetsNotInSameVnet`
+
+This is a terminal configuration conflict, not a capacity shortage. Disable
+schedules and check the existing VM's NICs, their subnet resource IDs and any
+availability-set constraints. The runbook does not configure an availability
+set. Resource-group-name capitalization alone does not identify a different VNet.
+
+To use the required production VNet, supply its correct subnet's full
+`ExistingSubnetResourceId` and leave `VnetName` empty. Do not repoint an attached
+NIC or an existing VM across VNets, or delete production resources to force a
+retry. Explicit existing-subnet mode prevents VNet/subnet redeployment but cannot
+override Azure's VM/network placement constraints. Update saved schedule inputs
+as well as the published runbook before another controlled attempt.
+
 ### `QuotaExceeded`
 
 Open **Subscriptions > Usage + quotas**, filter by the VM region and NVads A10 v5
@@ -603,7 +692,8 @@ powershell -NoProfile -File .\tests\Test-DeployWithRetry.ps1
 They exercise the runbook without loading Az or calling Azure, parse both ARM
 templates, check expression delimiters, setup dependencies, secret boundaries,
 schedule opt-in behavior, parameter names/serialization, the wrapper-first Az
-preflight error stream, and the portal link.
+preflight error stream, existing-subnet isolation/validation/NSG attachment,
+subnet-scoped RBAC wiring, and the portal link.
 Windows PowerShell 5.1 is sufficient for these offline checks; **the deployed
 runtime is PowerShell 7.4**. These checks do not prove Azure deployment success,
 SKU capacity, credentials, RBAC propagation or policy compliance. No live Azure

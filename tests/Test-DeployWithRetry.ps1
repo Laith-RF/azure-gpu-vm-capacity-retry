@@ -383,6 +383,82 @@ Invoke-Test 'Private access remains the default' {
     Assert-True (-not $parameters.createPublicIp -and $parameters.adminSourceAddressPrefix -eq '') 'Networking defaults changed unexpectedly.'
 }
 
+Invoke-Test 'Managed VNet remains the default when no existing subnet is selected' {
+    $parameters = New-TemplateParameterObject
+    Assert-True ($parameters.existingSubnetResourceId -eq '' -and
+        $parameters.vnetName -eq "$VmName-vnet") 'Default managed-network parameters changed.'
+    $template = Get-DeploymentTemplateJson | ConvertFrom-Json
+    $vnet = @($template.resources | Where-Object { $_.type -eq 'Microsoft.Network/virtualNetworks' })
+    Assert-True ($vnet.Count -eq 1 -and $vnet[0].condition -eq "[empty(parameters('existingSubnetResourceId'))]") 'VNet deployment is not limited to managed-network mode.'
+}
+
+Invoke-Test 'Existing subnet mode references the exact subnet and excludes shared network writes' {
+    $ExistingSubnetResourceId = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/NETWORK-RG/providers/Microsoft.Network/virtualNetworks/PROD-VNET/subnets/gpu'
+    Assert-RunbookParameters
+    $parameters = New-TemplateParameterObject
+    Assert-True ($parameters.existingSubnetResourceId -ceq $ExistingSubnetResourceId) 'The selected existing subnet ID was changed or lost.'
+    $template = Get-DeploymentTemplateJson | ConvertFrom-Json
+    $networkWrites = @($template.resources | Where-Object {
+        $_.type -in @('Microsoft.Network/virtualNetworks', 'Microsoft.Network/virtualNetworks/subnets')
+    })
+    Assert-True ($networkWrites.Count -eq 1 -and
+        $networkWrites[0].condition -eq "[empty(parameters('existingSubnetResourceId'))]") 'A shared VNet or subnet can be redeployed.'
+    $nic = $template.resources | Where-Object { $_.type -eq 'Microsoft.Network/networkInterfaces' }
+    Assert-True ($nic.properties.ipConfigurations[0].properties.subnet.id -eq "[variables('subnetId')]" -and
+        $template.variables.subnetId -eq "[if(empty(parameters('existingSubnetResourceId')), format('{0}/subnets/{1}', resourceId('Microsoft.Network/virtualNetworks', parameters('vnetName')), variables('subnetName')), parameters('existingSubnetResourceId'))]") 'NIC does not use the supplied subnet directly.'
+}
+
+Invoke-Test 'Existing subnet keeps admin filtering on the NIC without changing subnet NSGs' {
+    $template = Get-DeploymentTemplateJson | ConvertFrom-Json
+    $nic = $template.resources | Where-Object { $_.type -eq 'Microsoft.Network/networkInterfaces' }
+    Assert-True ($nic.properties.networkSecurityGroup -eq "[if(empty(parameters('existingSubnetResourceId')), null(), createObject('id', resourceId('Microsoft.Network/networkSecurityGroups', variables('nsgName'))))]") 'Existing-subnet mode lost its NIC-level NSG or changed managed-mode attachment.'
+    Assert-True (($nic.dependsOn -join ' ').Contains('networkSecurityGroups')) 'NIC creation can race its NSG when VNet deployment is skipped.'
+    Assert-True ($template.variables.nsgName -eq "[if(empty(parameters('existingSubnetResourceId')), format('{0}-nsg', parameters('vmName')), format('{0}-nic-nsg', parameters('vmName')))]") 'Existing mode can overwrite the NSG from a previously managed subnet.'
+    $nsg = $template.resources | Where-Object { $_.type -eq 'Microsoft.Network/networkSecurityGroups' }
+    Assert-True ($nsg.properties.securityRules -eq "[if(empty(parameters('adminSourceAddressPrefix')), json('[]'), createArray(variables('adminRule')))]") 'Admin-source filtering changed.'
+}
+
+Invoke-Test 'Invalid existing subnet IDs fail before any Azure authentication or deployment' {
+    foreach ($id in @(
+        ' ', 'prod-vnet/default',
+        '/subscriptions/not-a-guid/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/prod/subnets/default',
+        '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/prod',
+        '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/prod/subnets/',
+        '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/prod/subnets/default?unexpected=true',
+        "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/prod/subnets/default`n"
+    )) {
+        $ExistingSubnetResourceId = $id
+        $failed = $false
+        try { Invoke-CapacityRetryRunbook | Out-Null } catch { $failed = $_.Exception.Message.Contains('ExistingSubnetResourceId') }
+        Assert-True $failed "Invalid subnet ID was accepted: $id"
+    }
+    Assert-True ($script:authCalls -eq 0 -and $script:attempts -eq 0) 'Invalid subnet input reached Azure.'
+}
+
+Invoke-Test 'Existing subnet cannot be combined with a managed VNet name' {
+    $ExistingSubnetResourceId = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/prod/subnets/default'
+    $VnetName = 'another-vnet'
+    $failed = $false
+    try { Invoke-CapacityRetryRunbook | Out-Null } catch { $failed = $_.Exception.Message.Contains('cannot be combined') }
+    Assert-True ($failed -and $script:attempts -eq 0 -and $script:authCalls -eq 0) 'Conflicting network selections were silently ignored.'
+}
+
+Invoke-Test 'An existing subnet in another resource group reaches the deployment unchanged' {
+    $SubscriptionId = '11111111-1111-1111-1111-111111111111'
+    $ExistingSubnetResourceId = "/subscriptions/$SubscriptionId/resourceGroups/network-rg/providers/Microsoft.Network/virtualNetworks/prod/subnets/gpu"
+    $result = Invoke-CapacityRetryRunbook
+    Assert-True ($result.Status -eq 'Succeeded' -and
+        $script:lastParameters.existingSubnetResourceId -ceq $ExistingSubnetResourceId) 'Cross-resource-group subnet selection was not forwarded.'
+}
+
+Invoke-Test 'An existing subnet in a different subscription is rejected before deployment' {
+    $SubscriptionId = '22222222-2222-2222-2222-222222222222'
+    $ExistingSubnetResourceId = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/net/providers/Microsoft.Network/virtualNetworks/prod/subnets/gpu'
+    $failed = $false
+    try { Invoke-CapacityRetryRunbook | Out-Null } catch { $failed = $_.Exception.Message.Contains('selected VM subscription') }
+    Assert-True ($failed -and $script:attempts -eq 0) 'Cross-subscription network selection reached deployment.'
+}
+
 Invoke-Test 'Public IP requires an explicit source address' {
     $CreatePublicIp = $true
     $rejected = $false
@@ -506,10 +582,16 @@ Invoke-Test 'Setup template is balanced and cannot immediately start a job or VM
         'Microsoft.Automation/automationAccounts/runbooks',
         'Microsoft.Automation/automationAccounts/schedules',
         'Microsoft.Automation/automationAccounts/jobSchedules',
-        'Microsoft.Authorization/roleAssignments'
+        'Microsoft.Authorization/roleAssignments',
+        'Microsoft.Resources/deployments'
     )
     foreach ($resource in $setup.resources) {
         Assert-True ($resource.type -in $allowedTypes) "Unexpected resource or execution side effect: $($resource.type)"
+        if ($resource.type -eq 'Microsoft.Resources/deployments') {
+            foreach ($child in $resource.properties.template.resources) {
+                Assert-True ($child.type -eq 'Microsoft.Authorization/roleAssignments') 'Nested setup can create workload resources or execute jobs.'
+            }
+        }
     }
     foreach ($type in @('schedules', 'jobSchedules')) {
         $resource = Get-SetupResource "Microsoft.Automation/automationAccounts/$type"
@@ -553,6 +635,22 @@ Invoke-Test 'Windows secret is confined to the conditional encrypted credential'
         $setup.parameters.privateRunbookContentUri.defaultValue -eq '') 'A private content SAS URL is not protected as input.'
 }
 
+Invoke-Test 'Existing subnet permission is optional and limited to that subnet' {
+    $grant = Get-SetupResource 'Microsoft.Resources/deployments'
+    Assert-True ($grant.condition -eq "[and(not(empty(parameters('existingSubnetResourceId'))), parameters('grantExistingSubnetAccess'))]") 'Network access can be granted without selecting an existing subnet or despite opting out.'
+    Assert-True ($grant.resourceGroup -eq "[variables('existingSubnetResourceGroup')]" -and
+        $grant.properties.expressionEvaluationOptions.scope -eq 'inner' -and
+        $grant.properties.parameters.subnetResourceId.value -eq "[parameters('existingSubnetResourceId')]") 'Cross-resource-group grant has incorrect scope or inputs.'
+    $roles = @($grant.properties.template.resources)
+    Assert-True ($roles.Count -eq 1 -and
+        $roles[0].scope -eq "[parameters('subnetResourceId')]" -and
+        $roles[0].properties.roleDefinitionId.Contains('4d97b98b-1d4f-4787-a291-c67834d212e7')) 'Network permissions extend beyond the selected subnet.'
+    $schedule = Get-SetupResource 'Microsoft.Automation/automationAccounts/schedules'
+    Assert-True (($schedule.dependsOn -join ' ').Contains("variables('subnetAccessDeploymentName')")) 'Schedule can be created before the optional subnet grant.'
+    Assert-True ($setup.variables.runbookParameters.ExistingSubnetResourceId.Contains("parameters('existingSubnetResourceId')") -and
+        $setup.outputs.runbookParametersForManualStart.value.ExistingSubnetResourceId -eq "[parameters('existingSubnetResourceId')]") 'Existing subnet option is missing from manual or scheduled jobs.'
+}
+
 Invoke-Test 'Schedule waits for publication, credentials and target RBAC' {
     $schedule = Get-SetupResource 'Microsoft.Automation/automationAccounts/schedules'
     $binding = Get-SetupResource 'Microsoft.Automation/automationAccounts/jobSchedules'
@@ -590,6 +688,7 @@ Invoke-Test 'REST argument serialization preserves booleans and escaped strings'
         ResourceGroup = 'test-rg'
         OsType = 'linux'
         AdminSshPublicKey = "ssh-rsa public-key comment `"quoted`"`nsecond line"
+        ExistingSubnetResourceId = '/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/network-rg/providers/Microsoft.Network/virtualNetworks/prod/subnets/gpu'
         CreatePublicIp = $false
     }
     $decoded = @{}
@@ -602,6 +701,7 @@ Invoke-Test 'REST argument serialization preserves booleans and escaped strings'
         . $parameterBlock @decoded
         Assert-True ($CreatePublicIp -is [bool] -and -not $CreatePublicIp) 'False public-access argument became true.'
         Assert-True ($AdminSshPublicKey -ceq $arguments.AdminSshPublicKey) 'Quotes or newlines in the public key were corrupted.'
+        Assert-True ($ExistingSubnetResourceId -ceq $arguments.ExistingSubnetResourceId) 'Existing subnet ID was corrupted during schedule serialization.'
         Assert-RunbookParameters
     }
     $decoded.CreatePublicIp = $true

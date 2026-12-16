@@ -71,6 +71,16 @@
       "defaultValue": "",
       "metadata": { "description": "REQUIRED for Linux: complete SSH public key, not the private key. Leave empty for Windows." }
     },
+    "existingSubnetResourceId": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": { "description": "Optional full existing subnet resource ID, in this subscription and the VM region. Uses that subnet without redeploying its VNet/subnet/subnet NSG. Empty creates a dedicated VNet. This does not migrate an existing VM between VNets." }
+    },
+    "grantExistingSubnetAccess": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": { "description": "When an existing subnet is selected, grant the identity Network Contributor on that subnet only. Requires deployment permission on its resource group and role-assignment permission on the subnet. False leaves network access grants to the network administrator." }
+    },
     "createPublicIp": {
       "type": "bool",
       "defaultValue": false,
@@ -123,6 +133,8 @@
     "runtimeName": "PowerShell-74-Az",
     "credentialName": "vm-admin",
     "scheduleName": "capacity-retry-hourly",
+    "existingSubnetResourceGroup": "[if(empty(parameters('existingSubnetResourceId')), resourceGroup().name, split(parameters('existingSubnetResourceId'), '/')[4])]",
+    "subnetAccessDeploymentName": "[format('capacity-subnet-access-{0}', uniqueString(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))))]",
     "contributorRoleId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')]",
     "runbookParameters": {
       "ResourceGroup": "[runbook.serializeArgument(createArray(resourceGroup().name))]",
@@ -134,6 +146,7 @@
       "AdminUsername": "[runbook.serializeArgument(createArray(parameters('adminUsername')))]",
       "AdminCredentialAssetName": "[runbook.serializeArgument(createArray(if(equals(parameters('osType'), 'windows'), variables('credentialName'), '')))]",
       "AdminSshPublicKey": "[runbook.serializeArgument(createArray(parameters('adminSshPublicKey')))]",
+      "ExistingSubnetResourceId": "[runbook.serializeArgument(createArray(parameters('existingSubnetResourceId')))]",
       "CreatePublicIp": "[runbook.serializeArgument(createArray(parameters('createPublicIp')))]",
       "AdminSourceAddressPrefix": "[runbook.serializeArgument(createArray(parameters('adminSourceAddressPrefix')))]"
     }
@@ -160,6 +173,43 @@
         "roleDefinitionId": "[variables('contributorRoleId')]",
         "principalId": "[reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2024-10-23', 'Full').identity.principalId]",
         "principalType": "ServicePrincipal"
+      },
+      "dependsOn": ["[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"]
+    },
+    {
+      "condition": "[and(not(empty(parameters('existingSubnetResourceId'))), parameters('grantExistingSubnetAccess'))]",
+      "type": "Microsoft.Resources/deployments",
+      "apiVersion": "2022-09-01",
+      "name": "[variables('subnetAccessDeploymentName')]",
+      "resourceGroup": "[variables('existingSubnetResourceGroup')]",
+      "properties": {
+        "mode": "Incremental",
+        "expressionEvaluationOptions": { "scope": "inner" },
+        "parameters": {
+          "subnetResourceId": { "value": "[parameters('existingSubnetResourceId')]" },
+          "principalId": { "value": "[reference(resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), '2024-10-23', 'Full').identity.principalId]" }
+        },
+        "template": {
+          "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+          "contentVersion": "1.0.0.0",
+          "parameters": {
+            "subnetResourceId": { "type": "string" },
+            "principalId": { "type": "string" }
+          },
+          "resources": [
+            {
+              "type": "Microsoft.Authorization/roleAssignments",
+              "apiVersion": "2022-04-01",
+              "name": "[guid(parameters('subnetResourceId'), parameters('principalId'), 'capacity-retry-network')]",
+              "scope": "[parameters('subnetResourceId')]",
+              "properties": {
+                "roleDefinitionId": "[subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4d97b98b-1d4f-4787-a291-c67834d212e7')]",
+                "principalId": "[parameters('principalId')]",
+                "principalType": "ServicePrincipal"
+              }
+            }
+          ]
+        }
       },
       "dependsOn": ["[resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName'))]"]
     },
@@ -219,6 +269,7 @@
       "dependsOn": [
         "[resourceId('Microsoft.Automation/automationAccounts/runbooks', parameters('automationAccountName'), variables('runbookName'))]",
         "[extensionResourceId(resourceGroup().id, 'Microsoft.Authorization/roleAssignments', guid(resourceGroup().id, resourceId('Microsoft.Automation/automationAccounts', parameters('automationAccountName')), 'capacity-retry-contributor'))]",
+        "[resourceId(variables('existingSubnetResourceGroup'), 'Microsoft.Resources/deployments', variables('subnetAccessDeploymentName'))]",
         "[resourceId('Microsoft.Automation/automationAccounts/credentials', parameters('automationAccountName'), variables('credentialName'))]"
       ]
     },
@@ -257,6 +308,7 @@
         "AdminUsername": "[parameters('adminUsername')]",
         "AdminCredentialAssetName": "[if(equals(parameters('osType'), 'windows'), variables('credentialName'), '')]",
         "AdminSshPublicKey": "[parameters('adminSshPublicKey')]",
+        "ExistingSubnetResourceId": "[parameters('existingSubnetResourceId')]",
         "CreatePublicIp": "[parameters('createPublicIp')]",
         "AdminSourceAddressPrefix": "[parameters('adminSourceAddressPrefix')]"
       }
