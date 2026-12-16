@@ -38,7 +38,7 @@ param(
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9-]*$')]
     [string]$VmName = 'gpu-nv36-a10',
     [ValidateNotNullOrEmpty()]
-    [string]$VmSize = 'Standard_NV36ads_A10_v5',
+    [string]$VmSize = 'Standard_NC40ads_H100_v5',
     [ValidateSet('windows', 'linux')]
     [string]$OsType = 'windows',
     [string]$AdminUsername = 'azureuser',

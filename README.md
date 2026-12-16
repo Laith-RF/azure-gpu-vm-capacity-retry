@@ -20,7 +20,7 @@ The default deployment is:
 | Setting | Default |
 |---|---|
 | Region | UAE North (`uaenorth`) |
-| VM size | `Standard_NV36ads_A10_v5` |
+| VM size | `Standard_NC40ads_H100_v5` |
 | Operating system | Windows Server 2022 Azure Edition |
 | Placement | Regional, with no availability zone |
 | Network | New VNet, subnet, NSG, NIC, and optional public IP |
@@ -274,7 +274,7 @@ You need:
 - `Owner`, or resource-write access plus `User Access Administrator`, at the
   target resource-group scope to create resources and grant the identity a role.
 - Approved quota for the selected VM family and region. The default VM requires
-  36 NVads A10 v5 family vCPUs.
+  40 NCads H100 v5 family vCPUs and enough regional total vCPU quota.
 - Permission under your organization's Azure Policy to create the VM and network
   resources used by the template.
 - A strong Windows administrator password, or an SSH public key for Linux.
@@ -438,7 +438,7 @@ The runbook exposes these parameters:
 | `SubscriptionId` | No | Current identity context | Set this when the identity can access multiple subscriptions. |
 | `Location` | No | `uaenorth` | Azure region for the VM and network resources. |
 | `VmName` | No | `gpu-nv36-a10` | Stable VM name used across retries. |
-| `VmSize` | No | `Standard_NV36ads_A10_v5` | Requested Azure VM SKU. |
+| `VmSize` | No | `Standard_NC40ads_H100_v5` | Requested Azure VM SKU. |
 | `OsType` | No | `windows` | `windows` or `linux`. |
 | `AdminUsername` | No | `azureuser` | Guest OS administrator username. |
 | `AdminPassword` | Windows alternative | Empty | Legacy plaintext job input; prefer the encrypted credential asset instead. |
@@ -468,7 +468,7 @@ ResourceGroup              rg-gpu-uaenorth
 SubscriptionId             <SUBSCRIPTION_ID>
 Location                   uaenorth
 VmName                     gpu-nv36-a10
-VmSize                     Standard_NV36ads_A10_v5
+VmSize                     Standard_NC40ads_H100_v5
 OsType                     windows
 AdminUsername              azureuser
 AdminCredentialAssetName   vm-admin
@@ -636,9 +636,9 @@ as well as the published runbook before another controlled attempt.
 
 ### `QuotaExceeded`
 
-Open **Subscriptions > Usage + quotas**, filter by the VM region and NVads A10 v5
-family, then request enough quota for the selected SKU. Quota approval does not
-guarantee physical capacity.
+Open **Subscriptions > Usage + quotas**, filter by the VM region and the selected
+VM family (NCads H100 v5 by default), then request enough quota for the selected
+SKU. Quota approval does not guarantee physical capacity.
 
 ### `SkuNotAvailable` or `AllocationFailed`
 
